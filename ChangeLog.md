@@ -1,5 +1,47 @@
 # Changelog for reggression
 
+## 2.8.0
+
+### Maximum expression size for `getNExpressions` (`maxlen`)
+
+- New `maxlen` argument (CLI token `maxlen=NNN`, Python `getNExpressions(...,
+  maxlen=)`): enumerates only expressions up to the given size and prunes
+  larger ones *during* the enumeration, so long (e.g. cycle-spliced) variants
+  neither appear in the output nor consume the row budget. Size counts the
+  printed symbols of the expression: every variable, parameter and numeric
+  constant, every operator, and division as a single operator (including the
+  printed `1` of a leading `(1 / z)` factor). Permutation variants are
+  re-checked too.
+
+### Robust and fast enumeration on rule-rewritten graphs
+
+- `getNExprs` retries merged-away e-class ids at their canonical root
+  (rules like `t0 -> square(t0)` absorb heavily-referenced classes and
+  orphan the ids stored in parent e-nodes); previously the whole enumeration
+  silently came out empty.
+- The enumeration work is bounded by a global expansion budget split into
+  equal slices per e-node and per child (cycle e-nodes added by rules can no
+  longer starve the natural trees), with per-call page and canonical caches;
+  dense/cyclic rule graphs complete in seconds instead of minutes. The depth
+  cap is consumed per nesting level (sibling e-nodes share their level).
+- E-nodes are enumerated cost-best first.
+
+### `asDiv` rendering
+
+- Consecutive `Recip` factors chain as repeated division
+  (`(x0 / t0) / (x1 ^ 2.0)` instead of `(x0 / t0) * (1 / (x1 ^ 2.0))`); a
+  single division unit is not double-wrapped.
+
+### User rules
+
+- Bare-wildcard rule sources (e.g. `v0 -> v0*v0/v0`) now match every e-class
+  (srtree 3.1); previously they silently matched nothing.
+- Fixed constant folding erasing parameter structure at insertion, so
+  rewrite targets like `recip(t0) * ...` are no longer silently folded back
+  (srtree 3.1).
+
+Depends on `srtree >= 3.1` and `srtree-db >= 0.1.5.1`.
+
 ## 2.7.0
 
 ### Rest patterns in user rules (`...`)

@@ -460,7 +460,7 @@ class Reggression():
         rs = _ruleset_arg(ruleset)
         query = f"eqsat {self._dbSpec()} {self.dataset_name} {n} {rs}"
         return self.runQuery(query, df=False)
-    def getNExpressions(self, eid, n=10, permutations="off", asDiv=False, asSqr=False):
+    def getNExpressions(self, eid, n=10, permutations="off", asDiv=False, asSqr=False, maxlen=0):
         ''' return up to n expressions equivalent to e-class id eid
 
         The expressions are enumerated by crossing the e-node alternatives of
@@ -487,15 +487,28 @@ class Reggression():
             factor before them (Mul[x, y, Recip z] renders as `x * (y / z)`,
             Mul[x, Recip z, y] as `(x / z) * y`, Mul[Recip z, x, y] as
             `(1 / z) * x * y`), so permuted orderings stay distinct.
+            Consecutive Recips chain as repeated division (Mul[x, Recip z,
+            Recip w] renders as `((x / z) / w)`).
 
         asSqr : bool, default=False
             Render squares as `SQR(x)` instead of `(x ^ 2.0)`.
+
+        maxlen : int, default=0
+            Maximum expression size (0 = no limit), counted as the number of
+            nodes as written -- every variable, parameter and numeric
+            constant counts one, every operator counts one, and a division
+            counts as one operator (so `x0 * (t0 / (x1 ^ 2.0))` has size 7).
+            Expressions larger than this are pruned while enumerating, so
+            long (e.g. cycle-spliced) variants neither show up in the output
+            nor consume the row budget `n`.
         '''
         opts = ["permutations" if permutations else "off"] if isinstance(permutations, bool) else [str(permutations)]
         if asDiv:
             opts.append("div")
         if asSqr:
             opts.append("sqr")
+        if maxlen and maxlen > 0:
+            opts.append(f"maxlen={int(maxlen)}")
         return self.runQuery(f"getNExprs {self._dbSpec()} {self.dataset_name} {n} {eid} {' '.join(opts)}")
     def subtrees(self, n):
         ''' Return the subtrees of e-class n

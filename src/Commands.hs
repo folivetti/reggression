@@ -10,6 +10,7 @@ import Data.Attoparsec.ByteString.Char8 hiding ( match )
 import qualified Data.ByteString.Char8 as B
 import Data.Maybe
 import Text.Read ( readMaybe )
+import Data.IORef ( IORef, newIORef, readIORef, writeIORef, modifyIORef' )
 import Data.Monoid (All(..))
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
@@ -1356,10 +1357,15 @@ run (DBSubtrees fname fitPath ds eid) = do
 run (DBGetNExprs fname fitPath ds n eid opts) =
   case parseDisplayArgs (words opts) of
     Left err -> pure . SimpleStr $ "getNExprs failed: " <> err
-    Right (perm, asDiv, asSqr) -> do
-      ts <- liftIO $ withBackend fname $ \db -> extractNFromDB db n 15 eid
-      let exprs = nubBy (\a b -> showExpr a == showExpr b) ts
-          rows = nub [showExprOpts asDiv asSqr t | t <- permuteSumMul perm exprs]
+    Right (perm, asDiv, asSqr, mlen) -> do
+      ts <- liftIO $ withBackend fname $ \db -> extractNFromDB db n mlen 15 eid
+      let exprs = nubByKey showExpr ts
+          -- permutations can change the printed size (a division moved to
+          -- the head of a product adds its `1` placeholder), so the variants
+          -- are re-checked against maxlen
+          rows = nubByKey id [showExprOpts asDiv asSqr t
+                             | t <- permuteSumMul perm exprs
+                             , mlen <= 0 || exprSize t <= mlen]
       pure . SimpleStr $ intercalate "\n" ("Expression" : rows)
 
 -- | DB-native getNEclasses: like getNExprs but returns e-class ID sets.
@@ -1689,11 +1695,12 @@ run (EqSatStep n rs dataInfo) = do
 run (GetNExprs n eid opts) =
   case parseDisplayArgs (words opts) of
     Left err -> pure . SimpleStr $ "getNExprs failed: " <> err
-    Right (perm, asDiv, asSqr)
+    Right (perm, asDiv, asSqr, mlen)
       | asDiv || asSqr -> pure . SimpleStr $
           "getNExprs failed: the div and sqr display options are only supported by the DB-native getNExprs"
-      | otherwise -> do ts <- getNExpressionsFrom n eid
-                        pure $ MultiTrees $ permuteSumMul perm ts
+      | otherwise -> do ts <- getNExpressionsFrom n mlen eid
+                        pure $ MultiTrees [ t | t <- permuteSumMul perm ts
+                                             , mlen <= 0 || exprSize t <= mlen ]
 
 run (GetNEclass n eid) = do
   ids <- getNEclassFrom n eid
@@ -2211,50 +2218,133 @@ naryTreeOp op ts = foldr1 (\a b -> Fix (Bin (toOp op) a b)) ts
 -- | Enumerates up to @n@ expressions rooted at @eid@ by crossing the e-node
 -- alternatives of every child e-class (the DB-native counterpart of
 -- 'getNExpressionsFrom'), with a depth cap @d@ (15, as in the in-memory
--- version). The caller dedupes; 'naryTreeOp' rebuilds n-ary nodes.
-extractNFromDB :: SqlBackend db => db -> Int -> Int -> EClassId -> IO [Fix SRTree]
-extractNFromDB _ _ 0 _ = pure []
-extractNFromDB db n d eid = do
-  mPage <- readPage db eid
-  case mPage of
-    Nothing -> pure []
-    Just page -> do
-      let nodes = Set.toList (_eNodes (decode page :: EClass))
-      concat <$> go n d nodes
+-- version) and the same per-path e-class visit budget ('maxClassVisits'):
+-- a class whose path budget is exhausted contributes no trees, cutting cyclic
+-- re-entry (e.g. from a @v0 -> v0 * v0 / v0@ rewrite) instead of expanding it
+-- to the depth cap. Trees of size more than @mlen@ (@mlen <= 0@ = no limit,
+-- size as in 'exprSize': printed variables/parameters/operators, constants
+-- not counted) are pruned as they are built, so long (e.g. cycle-spliced)
+-- variants do not consume the row budget. A merged-away id (no page, or an
+-- emptied one) is retried at its canonical root, so ids orphaned by
+-- @merge@ (e.g. by a @t0 -> square(t0)@ rule) do not silently empty the
+-- whole enumeration. The caller dedupes; 'naryTreeOp' rebuilds n-ary nodes.
+extractNFromDB :: SqlBackend db => db -> Int -> Int -> Int -> EClassId -> IO [Fix SRTree]
+extractNFromDB db n mlen d eid = do
+  ref   <- newIORef maxExtractNodes
+  cache <- (,) <$> newIORef IntMap.empty <*> newIORef IntMap.empty
+  extractNFromDBVis db ref cache n mlen d maxExtractNodes IntMap.empty eid
+
+-- | @bud@ is the caller's slice of the *global* expansion budget (@ref@):
+-- every call decrements the global counter (bounding the total work) and
+-- fans its own slice out equally among its e-nodes/children (bounding each
+-- participant, so cycle e-nodes cannot starve the natural ones).
+extractNFromDBVis :: SqlBackend db => db -> IORef Int -> (IORef (IntMap.IntMap (Maybe EClass)), IORef (IntMap.IntMap EClassId)) -> Int -> Int -> Int -> Int -> IntMap.IntMap Int -> EClassId -> IO [Fix SRTree]
+extractNFromDBVis db ref cache n mlen d bud visits eid
+  | bud <= 0 || d <= 0 = pure []
+  | otherwise = do
+      b <- readIORef ref
+      if b <= 0
+        then pure []
+        else do writeIORef ref (b - 1)
+                extractNFromDBCore db ref cache n mlen d bud visits eid
+
+-- | The total expansion budget ('maxExtractNodes') bounds the search work on
+-- dense/cyclic graphs; results are truncated rather than the search exploding.
+extractNFromDBCore :: SqlBackend db => db -> IORef Int -> (IORef (IntMap.IntMap (Maybe EClass)), IORef (IntMap.IntMap EClassId)) -> Int -> Int -> Int -> Int -> IntMap.IntMap Int -> EClassId -> IO [Fix SRTree]
+extractNFromDBCore db ref cache n mlen d bud visits eid = do
+  let visits' = IntMap.insertWith (+) eid 1 visits
+  if visits' IntMap.! eid > maxClassVisits
+    then pure []
+    else do
+      mPage <- cachedRead cache eid
+      case mPage of
+        Nothing -> retryCanonical visits'
+        Just ec -> do
+          let best  = _best (_info ec)
+              -- the cost-best e-node (usually the natural/terminal one) first,
+              -- terminals before deep junk: cycle e-nodes must not starve the
+              -- enumeration of the natural trees
+              nodes = sortOn (\en -> (if en == best then 0 else 1, length (eChildren en)))
+                             (Set.toList (_eNodes ec))
+          case nodes of
+            [] -> retryCanonical visits'
+            _  -> concat <$> go n d bud visits' nodes
   where
-    go _ _ [] = pure []
-    go _ 0 _  = pure []
-    go n' d' (node:ns) = do
+    -- a merged-away id has no page (or an emptied one): retry at its
+    -- canonical root. The visit budget bounds canonical-chain loops.
+    retryCanonical v = do
+      eid' <- cachedCanon eid
+      if eid' == eid then pure [] else extractNFromDBVis db ref cache n mlen d bud v eid'
+    -- per-call caches: the same classes (and the same canonical redirects of
+    -- merged-away ids) are revisited through many paths; reading/decoding each
+    -- page and resolving each canonical once keeps the traversal cheap
+    cachedRead c e = do
+      cm <- readIORef (fst c)
+      case IntMap.lookup e cm of
+        Just v  -> pure v
+        Nothing -> do
+          mp <- readPage db e
+          let v = fmap (\p -> decode p :: EClass) mp
+          modifyIORef' (fst c) (IntMap.insert e v)
+          pure v
+    cachedCanon e = do
+      cm <- readIORef (snd cache)
+      case IntMap.lookup e cm of
+        Just c  -> pure c
+        Nothing -> do
+          c <- canonicalEidDB db e
+          modifyIORef' (snd cache) (IntMap.insert e c)
+          pure c
+    small t = mlen <= 0 || exprSize t <= mlen
+    go _ _ _ _ [] = pure []
+    go _ 0 _ _ _  = pure []
+    go n' d' b v nodes@(node:ns)
+      | b <= 0 = pure []
+      | otherwise = do
+      -- every e-node gets an equal share of the remaining budget slice
+      let bSlice = max 1 (b `div` length nodes)
       tt <- case node of
               EVar ix     -> pure [Fix (Var ix)]
               EParam ix   -> pure [Fix (Param ix)]
               EConst x    -> pure [Fix (Const x)]
-              EUni f t    -> Prelude.map (Fix . Uni f) <$> extractNFromDB db n' (d' - 1) t
-              EBin op l r -> do l' <- extractNFromDB db n' (d' - 1) l
-                                r' <- extractNFromDB db n' (d' - 1) r
-                                pure $ Prelude.take n [Fix (Bin op li ri) | li <- l', ri <- r']
-              ENAry op xs -> do tss <- mapM (extractNFromDB db n' (d' - 1)) (expandedList xs)
-                                pure $ Prelude.take n [naryTreeOp op comb | comb <- sequence tss]
+              EUni f t    -> do ts <- extractNFromDBVis db ref cache n' mlen (d' - 1) bSlice v t
+                                pure $ filter small (Prelude.map (Fix . Uni f) ts)
+              EBin op l r -> do l' <- extractNFromDBVis db ref cache n' mlen (d' - 1) (max 1 (bSlice `div` 2)) v l
+                                r' <- extractNFromDBVis db ref cache n' mlen (d' - 1) (max 1 (bSlice `div` 2)) v r
+                                pure [t | [li, ri] <- crossBySize n (sizeBudget mlen (if op == Mul then 0 else 1))
+                                                 [annotateBin op l', annotateBin op r']
+                                     , let t = Fix (Bin op li ri), small t]
+              ENAry op xs -> do let ys = expandedList xs
+                                    bEach = max 1 (bSlice `div` max 1 (length ys))
+                                tss <- forM ys $ \y -> extractNFromDBVis db ref cache n' mlen (d' - 1) bEach v y
+                                pure [t | comb <- crossBySize n (sizeBudget mlen (if op == EMul then 0 else length ys - 1))
+                                                 (map (annotateNAry op) tss)
+                                     , let t = naryTreeOp op comb, small t]
       let n'' = n' - length tt
       if n'' <= 0
         then pure [tt]
-        else (tt :) <$> go n'' (d' - 1) ns
+        else (tt :) <$> go n'' d' (max 0 (b - bSlice)) v ns   -- sibling e-nodes share the depth level
 
 -- * Permutations of sum and product children
 
 -- | Parses the optional arguments of @getNExprs@: the permutation mode
 -- (@off@ = one row per expression, @permutations@ = one row per distinct
--- ordering of the children of every sum/product) and the display options
--- @div@ and @sqr@ (see 'showExprOpts').
-parseDisplayArgs :: [String] -> Either String (Bool, Bool, Bool)
-parseDisplayArgs = foldM step (False, False, False)
+-- ordering of the children of every sum/product), the display options
+-- @div@ and @sqr@ (see 'showExprOpts'), and @maxlen=NNN@ (maximum expression
+-- size, 0 = no limit; size as in 'exprSize'), longer expressions are pruned
+-- during the enumeration, so they do not consume the row budget).
+parseDisplayArgs :: [String] -> Either String (Bool, Bool, Bool, Int)
+parseDisplayArgs = foldM step (False, False, False, 0)
   where
-    step (p, d, s) tok = case map toLower tok of
-      m | m `elem` ["off", "none", "false", "no"] -> Right (False, d, s)
-        | m `elem` ["permutations", "permute", "perms", "on", "true", "yes"] -> Right (True, d, s)
-        | m == "div" -> Right (p, True, s)
-        | m == "sqr" -> Right (p, d, True)
-        | otherwise -> Left ("unknown option '" <> tok <> "': use off|permutations, div, sqr")
+    step (p, d, s, ml) tok = case map toLower tok of
+      m | m `elem` ["off", "none", "false", "no"] -> Right (False, d, s, ml)
+        | m `elem` ["permutations", "permute", "perms", "on", "true", "yes"] -> Right (True, d, s, ml)
+        | m == "div" -> Right (p, True, s, ml)
+        | m == "sqr" -> Right (p, d, True, ml)
+        | "maxlen=" `isPrefixOf` m -> case readMaybe (drop 7 m) of
+            Just v | v >= 0 -> Right (p, d, s, v)
+            _ -> Left ("invalid maxlen value '" <> tok <> "': expected maxlen=NNN")
+        | otherwise -> Left ("unknown option '" <> tok <> "': use off|permutations, div, sqr, maxlen=NNN")
 
 -- | Renders a tree like 'showExpr' with optional display rewrites: @div@
 -- renders @Recip@ factors inside a product as divisions (@x * Recip(y)@ is
@@ -2284,37 +2374,73 @@ showExprOpts asDiv asSqr = go
     isRec _ = False
     flattenMul (Fix (Bin Mul l r)) = flattenMul l ++ flattenMul r
     flattenMul x = [x]
-    -- each Recip factor renders as a division paired with the factor right
-    -- before it (or 1 when it comes first): Mul[x, y, Recip z] renders as
-    -- x * (y / z), Mul[x, Recip z, y] as (x / z) * y, Mul[Recip z, x, y] as
-    -- (1 / z) * x * y -- so permutations keep distinct renderings.
-    renderChain fs = "(" <> intercalate " * " (units fs) <> ")"
+    -- each Recip factor renders as a division appended to the factor right
+    -- before it (or 1 when it comes first); consecutive Recips chain as
+    -- repeated division: Mul[x, y, Recip z] renders as x * (y / z),
+    -- Mul[x, Recip z, y] as (x / z) * y, Mul[Recip z, x, y] as
+    -- (1 / z) * x * y, and Mul[x, Recip z, Recip w] as ((x / z) / w) -- so
+    -- permutations keep distinct renderings.
+    renderChain fs = case foldl step [] fs of
+      [u] -> u
+      us  -> "(" <> intercalate " * " (reverse us) <> ")"
       where
-        units [] = []
-        units (f : rest) = case f of
-          Fix (Uni Recip r) -> ("(1 / " <> go r <> ")") : units rest
-          _ -> case rest of
-                 (Fix (Uni Recip r) : rest') -> ("(" <> go f <> " / " <> go r <> ")") : units rest'
-                 _ -> go f : units rest 
+        step segs (Fix (Uni Recip r)) = case segs of
+          (prev : rest) -> ("(" <> prev <> " / " <> go r <> ")") : rest
+          []            -> ["(1 / " <> go r <> ")"]
+        step segs f = go f : segs
 
 -- | Expands each tree into its distinct sum/mul orderings when the flag is
--- set (natural order first), keeping the input as-is otherwise.
+-- set (natural order first), keeping the input as-is otherwise. At most
+-- 'maxPermRows' orderings are kept per expression and at most 'maxPermScan'
+-- raw candidates are examined, deduplicating as they are generated (the raw
+-- cross product of nested chain orderings is factorial and must never be
+-- materialised).
 permuteSumMul :: Bool -> [Fix SRTree] -> [Fix SRTree]
 permuteSumMul False ts = ts
-permuteSumMul True  ts = concatMap (Prelude.take maxPermRows . permuteTree) ts
+permuteSumMul True  ts = concatMap (takeDistinctBy showExpr maxPermRows maxPermScan . permuteTree) ts
 
 -- | Upper bound on the number of orderings shown per expression (a k-ary
 -- sum/product has k! orderings).
 maxPermRows :: Int
 maxPermRows = 1000
 
--- | All distinct orderings of the children of every @+@ and @*@ node of a
--- tree, natural order first. Only @+@ and @*@ chains are permuted; @-@,
--- @/@, ... are kept intact (their subtrees are still permuted). Chains are
--- rebuilt right-associated, matching 'naryTreeOp', so the natural ordering
+-- | Upper bound on how many raw orderings are examined per expression before
+-- giving up: a guard for expressions whose distinct orderings are few but
+-- whose raw cross product is factorial (e.g. chains of repeated factors).
+maxPermScan :: Int
+maxPermScan = 20000
+
+-- | Order-preserving deduplication by a printed key (O(n) via a hash set),
+-- replacing the quadratic 'nub'/'nubBy' on large permutation outputs.
+nubByKey :: (a -> String) -> [a] -> [a]
+nubByKey key = go Set.empty
+  where
+    go _ [] = []
+    go seen (x:xs)
+      | s `Set.member` seen = go seen xs
+      | otherwise           = x : go (Set.insert s seen) xs
+      where s = key x
+
+-- | Takes up to @k@ elements with distinct keys, examining at most @scan@
+-- candidates (input order preserved).
+takeDistinctBy :: (a -> String) -> Int -> Int -> [a] -> [a]
+takeDistinctBy key k scan = go Set.empty 0 0
+  where
+    go _ _ _ [] = []
+    go seen examined kept (x:xs)
+      | kept >= k || examined >= scan = []
+      | s `Set.member` seen = go seen (examined + 1) kept xs
+      | otherwise           = x : go (Set.insert s seen) (examined + 1) (kept + 1) xs
+      where s = key x
+
+-- | All orderings of the children of every @+@ and @*@ node of a
+-- tree, natural order first (raw candidates: the caller deduplicates and
+-- caps them, see 'permuteSumMul'). Only @+@ and @*@ chains are permuted;
+-- @-@, @/@, ... are kept intact (their subtrees are still permuted). Chains
+-- are rebuilt right-associated, matching 'naryTreeOp', so the natural ordering
 -- reproduces the extracted tree.
 permuteTree :: Fix SRTree -> [Fix SRTree]
-permuteTree t = nubBy (\a b -> showExpr a == showExpr b) (t : alternatives t)
+permuteTree t = t : alternatives t
   where
     alternatives tr = case tr of
       Fix (Bin Add _ _) -> chainAlts Add (flattenChain Add tr)
