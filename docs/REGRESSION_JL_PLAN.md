@@ -468,8 +468,8 @@ end
 | `countPattern(p)` | `count_pattern(reg, p)` | `String` (or `parse_count`) |
 | `report(n; ci)` | `report(reg, n; ci)` | `String` (ragged report; optional `parse_report`) |
 | `optimize(n; ci)` | `optimize(reg, n; ci)` | `String` |
-| `eqsat(n)` | `eqsat(reg, n=1)` | `String` |
-| `getNExpressions(eid, n)` | `get_nexpressions(reg, eid, n=10)` | `DataFrame` (one `Expression` column) |
+| `eqsat(n, ruleset)` | `eqsat(reg; iterations=1, ruleset="default")` | `String` |
+| `getNExpressions(eid, n, permutations, asDiv, asSqr, maxlen)` | `get_nexpressions(reg, eid; n=10, permutations=false, as_div=false, as_sqr=false, maxlen=0)` | `Vector{String}` |
 | `getNEclasses(eid, n)` | `get_neclasses(reg, eid, n=10)` | `Vector{Vector{Int}}` |
 | `subtrees(n)` | `subtrees(reg, n)` | `Vector{Int}` |
 | `insert(expr, alg)` | `insert(reg, expr; alg=:TIR)` | `String` |
@@ -932,8 +932,12 @@ Additional native commands/wrappers added for the eqsat → fitted-DB workflow:
   `Id,Expression,Size,Key`.
 - `fitted-expressions` / `fitness_lookup` — enumerate fitted classes as
   `Id,Expression,Fitness,Key` and build a `Key => Fitness` dictionary.
-- `eqsat-frontier` / `eqsat_frontier`.
-- `getNExprs` / `get_nexpressions`.
+- `eqsat` / `eqsat` and `eqsat-frontier` / `eqsat_frontier` — both accept a
+  ruleset spec (builtin name, `@FILE`, inline rule string, or vector of rules,
+  normalised by `ruleset_arg`, mirroring the Python `_ruleset_arg`).
+- `getNExprs` / `get_nexpressions` — with the `permutations`, `as_div`,
+  `as_sqr` and `maxlen` display/pruning options mirroring the Python
+  `getNExpressions` API.
 - `report`.
 
 `Key` is a commutative/associative structural key (`relabelParams`, then
