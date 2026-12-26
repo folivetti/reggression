@@ -2361,6 +2361,7 @@ showExprOpts asDiv asSqr = go
     -- same rewrites as Data.SRTree.Print.removeProtection
     go (Fix (Uni SqrtAbs t))    = go (Fix (Uni Sqrt (Fix (Uni Abs t))))
     go (Fix (Uni LogAbs t))     = go (Fix (Uni Log (Fix (Uni Abs t))))
+    go (Fix (Uni Square t))     = go (Fix (Bin Power t (Fix (Const 2))))
     go (Fix (Uni Cube t))       = go (Fix (Bin Power t (Fix (Const 3))))
     go (Fix (Bin PowerAbs l r)) = go (Fix (Bin Power (Fix (Uni Abs l)) r))
     go (Fix (Bin AQ l r))       = go (Fix (Bin Div l (Fix (Uni Sqrt (Fix (Bin Add (Fix (Const 1)) (Fix (Bin Mul r r))))))))
