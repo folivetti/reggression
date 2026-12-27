@@ -1,5 +1,31 @@
 # Changelog for reggression
 
+## 2.8.1
+
+### Insert idempotency and round-trip closure for parameterized expressions
+
+- Inserting the same expression string twice now returns the same e-class
+  (`insert-check` reports `EID,1` the second time) for expressions with any
+  number of parameters. Previously every parameterized re-insert created
+  duplicate e-classes (the content-address index was mislabeled and the lookup
+  missed), hiding the discovery class from reverse eqsat moves.
+- **Parameter-preserving insert**: `insert`/`insert-check` accept an algorithm
+  suffix `-PARAMS` (e.g. `TIR-PARAMS`), Python `dbInsert(..., relabel=False)` /
+  `insert(..., relabel=False)`, Julia `db_insert!(reg, expr; relab=false)`.
+  In this mode `t<N>` is exactly `Param N`, no per-occurrence relabeling:
+  repeated `tN` labels stay shared (`t0 + t0` is one parameter with
+  multiplicity two) and every form printed by `getNExprs` can be re-inserted
+  verbatim into its own e-class (round-trip closure for neutral moves).
+- `getNExprs` output layout is now a deterministic function of the tree:
+  the children of every sum/product print in a canonical structural order
+  instead of e-class creation order, so `(x0 + x1)` and `(x1 + x0)` share one
+  class *and* print identically. `permutations` mode still lists the other
+  orderings (natural order first).
+- Requires `srtree >= 3.1.0.1` and `srtree-db >= 0.1.5.2` (the corresponding
+  e-graph and storage fixes).
+- New end-to-end acceptance script `tests/test_insert_roundtrip.py`.
+
+
 ## 2.8.0
 
 ### Maximum expression size for `getNExpressions` (`maxlen`)

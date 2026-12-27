@@ -1,5 +1,4 @@
 packages: 
   .
-  ../srtree
 allow-newer: table-layout:*, haskeline:*, aeson:*
 allow-newer: *

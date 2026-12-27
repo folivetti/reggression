@@ -58,7 +58,7 @@ def _preload_peer_ffi(pkg_name: str) -> None:
 
 _preload_peer_ffi("eggp")
 
-VERSION: str = "2.7.0"
+VERSION: str = "2.8.1"
 
 
 _hs_rts_init: bool = False
@@ -519,7 +519,7 @@ class Reggression():
             E-class id of the e-class
         '''
         return self.runQuery(f"subtrees {self._dbSpec()} {self.dataset_name} {n}", df=False)
-    def insert(self, expr, alg="TIR"):
+    def insert(self, expr, alg="TIR", relabel=True):
         ''' Insert a new expression
 
         Parameters
@@ -529,8 +529,15 @@ class Reggression():
         alg : str, default="TIR"
             Equation format/algorithm used to parse the expression (one of
             TIR, HL, OPERON, BINGO, GOMEA, PYSR, SBP, EPLEX, NEOGP).
+        relabel : bool, default=True
+            If True, parameter indices are relabeled per occurrence (so
+            `t0 + t0` arrives as two distinct parameters). If False, `t<N>`
+            is exactly `Param N`, no relabeling: repeated `tN` labels stay
+            shared and a printed form can be re-inserted verbatim into its
+            own e-class (round-trip closure).
         '''
-        return self.runQuery(f"insert {self._dbSpec()} {self.dataset_name} {alg} {expr}", df=False)
+        algArg = alg if relabel else f"{alg}-PARAMS"
+        return self.runQuery(f"insert {self._dbSpec()} {self.dataset_name} {algArg} {expr}", df=False)
     def pareto(self, byFitness=True, ci=False, dataPath=None):
         ''' Return the Pareto front of accuracy x size
 
@@ -834,7 +841,7 @@ class Reggression():
         dbSpec = f"{db}:{fd}" if fd else db
         rs = _ruleset_arg(ruleset)
         return self.runQuery(f"eqsat-frontier {dbSpec} {self.dataset_name} {iterations} {rs}", df=False)
-    def dbInsert(self, fname="", expr="", alg="TIR", fitDb=""):
+    def dbInsert(self, fname="", expr="", alg="TIR", fitDb="", relabel=True):
         ''' Local eggp delta: insert a single expression into the DB-backed
         (out-of-core) e-graph in `fname`. Its subgraph is written through and
         content-addressed (existing subexpressions dedup against the live
@@ -851,6 +858,12 @@ class Reggression():
             Expression to insert
         fitDb : str, default=""
             Optional separate fit database filename.
+        relabel : bool, default=True
+            If True, parameter indices are relabeled per occurrence (so
+            `t0 + t0` arrives as two distinct parameters). If False, `t<N>`
+            is exactly `Param N`, no relabeling: repeated `tN` labels stay
+            shared and a printed form can be re-inserted verbatim into its
+            own e-class (round-trip closure).
 
         Returns
         -------
@@ -859,7 +872,8 @@ class Reggression():
         db = fname or self.db
         fd = fitDb or self.fitDb
         dbSpec = f"{db}:{fd}" if fd else db
-        v = self.runQuery(f"insert {dbSpec} {self.dataset_name} {alg} {expr}", df=False)
+        algArg = alg if relabel else f"{alg}-PARAMS"
+        v = self.runQuery(f"insert {dbSpec} {self.dataset_name} {algArg} {expr}", df=False)
         return int(str(v).strip())
     def dbSetFit(self, fname="", eid=0, fitness=0.0, fitDb=""):
         ''' Record the fitness of a single e-class in `dataset_fit`, so a

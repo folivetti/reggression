@@ -24,7 +24,7 @@ import qualified Data.Map as Map
 import qualified Data.HashMap.Strict as HM
 import qualified Data.HashSet as Set
 import qualified Data.Vector.Unboxed as VU
-import Data.List ( nub, nubBy, permutations, sort, sortOn, intercalate, isPrefixOf )
+import Data.List ( nub, nubBy, permutations, sort, sortOn, intercalate, isPrefixOf, isSuffixOf )
 import Data.Ord (Down(..))
 import Data.List.Split ( splitOn )
 import Control.Lens (over)
@@ -38,7 +38,7 @@ import Data.SRTree.Eval
 import Data.SRTree.Derivative (deriveByParam)
 import Data.SRTree.Internal (countNodes, convertProtectedOps)
 import Data.SRTree.Print hiding ( printExpr )
-import Text.ParseSR (SRAlgs(..), parseSR, Output(..), showOutput)
+import Text.ParseSR (SRAlgs(..), parseSR, parseSRWith, Output(..), showOutput)
 import Text.ParseRule (resolveRules)
 import qualified Text.ParseRule as PR
 import System.Random
@@ -1896,7 +1896,8 @@ run (DBDistTokens fname fitPath ds n) = do
 dbInsertImpl :: String -> String -> String -> String -> String
              -> MyEGraph (Either String (EClassId, Bool))
 dbInsertImpl fname fitPath ds alg expr = do
-  let etree = parseSR (algToAlgs alg) "" False (B.pack expr)
+  let (algs, relabel) = parseInsertAlg alg
+      etree = parseSRWith relabel algs "" False (B.pack expr)
       fp = effectiveFitPath fname fitPath
       split = isSplitPath fname fitPath
   liftIO $ case etree of
@@ -2213,7 +2214,7 @@ expandNaryNodes db seen n ((cid, cnt) : rest) = do
 
 naryTreeOp :: NOp -> [Fix SRTree] -> Fix SRTree
 naryTreeOp _ [] = Fix (Var 0)
-naryTreeOp op ts = foldr1 (\a b -> Fix (Bin (toOp op) a b)) ts
+naryTreeOp op ts = foldr1 (\a b -> Fix (Bin (toOp op) a b)) (sortTrees ts)
 
 -- | Enumerates up to @n@ expressions rooted at @eid@ by crossing the e-node
 -- alternatives of every child e-class (the DB-native counterpart of
@@ -2679,6 +2680,19 @@ getFormat = Prelude.read . Prelude.map toUpper . Prelude.last . splitOn "."
 -- to the 'SRAlgs' parser to use, defaulting to TIR on an unknown name.
 algToAlgs :: String -> SRAlgs
 algToAlgs = fromMaybe TIR . readMaybe . Prelude.map toUpper
+
+-- | Parse the algorithm/format name accepted by the insert commands. A
+-- trailing @-PARAMS@ suffix (case-insensitive, e.g. @TIR-PARAMS@) selects the
+-- parameter-preserving parse mode: @t<N>@ in the input is exactly @Param N@,
+-- with no per-occurrence relabeling, so repeated @tN@ labels stay shared
+-- (@t0 + t0@ is one parameter with multiplicity two) and a printed form can
+-- be re-inserted verbatim into its own e-class. Without the suffix the
+-- parameters are relabeled per occurrence (the historical behavior).
+parseInsertAlg :: String -> (SRAlgs, Bool)
+parseInsertAlg alg
+  | "-PARAMS" `isSuffixOf` Prelude.map toUpper alg =
+      (algToAlgs (Prelude.take (Prelude.length alg - Prelude.length ("-PARAMS" :: String)) alg), False)
+  | otherwise = (algToAlgs alg, True)
 
 
 
