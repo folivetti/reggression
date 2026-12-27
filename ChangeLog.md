@@ -1,5 +1,154 @@
 # Changelog for reggression
 
+## 2.8.1
+
+### Insert idempotency and round-trip closure for parameterized expressions
+
+- Inserting the same expression string twice now returns the same e-class
+  (`insert-check` reports `EID,1` the second time) for expressions with any
+  number of parameters. Previously every parameterized re-insert created
+  duplicate e-classes (the content-address index was mislabeled and the lookup
+  missed), hiding the discovery class from reverse eqsat moves.
+- **Parameter-preserving insert**: `insert`/`insert-check` accept an algorithm
+  suffix `-PARAMS` (e.g. `TIR-PARAMS`), Python `dbInsert(..., relabel=False)` /
+  `insert(..., relabel=False)`, Julia `db_insert!(reg, expr; relab=false)`.
+  In this mode `t<N>` is exactly `Param N`, no per-occurrence relabeling:
+  repeated `tN` labels stay shared (`t0 + t0` is one parameter with
+  multiplicity two) and every form printed by `getNExprs` can be re-inserted
+  verbatim into its own e-class (round-trip closure for neutral moves).
+- `getNExprs` output layout is now a deterministic function of the tree:
+  the children of every sum/product print in a canonical structural order
+  instead of e-class creation order, so `(x0 + x1)` and `(x1 + x0)` share one
+  class *and* print identically. `permutations` mode still lists the other
+  orderings (natural order first).
+- Requires `srtree >= 3.1.0.1` and `srtree-db >= 0.1.5.2` (the corresponding
+  e-graph and storage fixes).
+- New end-to-end acceptance script `tests/test_insert_roundtrip.py`.
+
+
+## 2.8.0
+
+### Maximum expression size for `getNExpressions` (`maxlen`)
+
+- New `maxlen` argument (CLI token `maxlen=NNN`, Python `getNExpressions(...,
+  maxlen=)`): enumerates only expressions up to the given size and prunes
+  larger ones *during* the enumeration, so long (e.g. cycle-spliced) variants
+  neither appear in the output nor consume the row budget. Size counts the
+  printed symbols of the expression: every variable, parameter and numeric
+  constant, every operator, and division as a single operator (including the
+  printed `1` of a leading `(1 / z)` factor). Permutation variants are
+  re-checked too.
+
+### Robust and fast enumeration on rule-rewritten graphs
+
+- `getNExprs` retries merged-away e-class ids at their canonical root
+  (rules like `t0 -> square(t0)` absorb heavily-referenced classes and
+  orphan the ids stored in parent e-nodes); previously the whole enumeration
+  silently came out empty.
+- The enumeration work is bounded by a global expansion budget split into
+  equal slices per e-node and per child (cycle e-nodes added by rules can no
+  longer starve the natural trees), with per-call page and canonical caches;
+  dense/cyclic rule graphs complete in seconds instead of minutes. The depth
+  cap is consumed per nesting level (sibling e-nodes share their level).
+- E-nodes are enumerated cost-best first.
+
+### `asDiv` rendering
+
+- Consecutive `Recip` factors chain as repeated division
+  (`(x0 / t0) / (x1 ^ 2.0)` instead of `(x0 / t0) * (1 / (x1 ^ 2.0))`); a
+  single division unit is not double-wrapped.
+
+### User rules
+
+- Bare-wildcard rule sources (e.g. `v0 -> v0*v0/v0`) now match every e-class
+  (srtree 3.1); previously they silently matched nothing.
+- Fixed constant folding erasing parameter structure at insertion, so
+  rewrite targets like `recip(t0) * ...` are no longer silently folded back
+  (srtree 3.1).
+
+Depends on `srtree >= 3.1` and `srtree-db >= 0.1.5.1`.
+
+## 2.7.0
+
+### Rest patterns in user rules (`...`)
+
+- Rule patterns support `...` matching the remaining factors/summands of a
+  product/sum of any arity (e.g. `exp(v1) * ... -> recip(exp(negate(v1))) * ...`
+  rewrites the `exp` factor inside any product). Required for expressions like
+  `t0 * exp(...)/x1`, whose product is a flat 3-factor multiset that a
+  two-factor pattern cannot match (n-ary matching is exact-multiset).
+
+### Rule parsing correctness
+
+- Requires `srtree >= 3.0.2.0`: user rules no longer silently truncate on
+  parse errors (a rule with an unknown function, e.g. `negate(v1)` before
+  this release, could quietly become a different — unsound — rule and hang
+  eqsat), and `negate`/`neg` are available in the rule vocabulary.
+
+### getNExpressions sum/mul permutations
+
+- `getNExprs FILE DATASET N EID [off|permutations]` (Python
+  `getNExpressions(eid, n, permutations=...)`; CLI `getNExprs N id [...]`)
+  can display the orderings of the children of every `+` and `*` node, natural
+  order first (up to 1000 rows per expression).
+- `getNExprs` (DB-native) now enumerates up to N *distinct* expressions
+  equivalent to the e-class by crossing the e-node alternatives of its
+  sub-classes (`extractNFromDB`), instead of one tree per root e-node — so
+  rewritten equivalents are visible from the root e-class.
+- `getNExprs` display options (Python `getNExpressions(..., asDiv=, asSqr=)`):
+  `div` renders Recip factors inside products as division, paired with the
+  factor before them (`Mul[x, y, Recip z]` shown as `x * (y / z)`,
+  `Mul[x, Recip z, y]` as `(x / z) * y`, `Mul[Recip z, x, y]` as
+  `(1 / z) * x * y`) so permuted orderings stay distinct; `sqr` renders
+  squares as `SQR(x)` instead of `(x ^ 2.0)`. Division chains are
+  parenthesized like any compound (`t0 ^ (t1 * (SQR(x0) / SQR(x1)))`), so
+  nested renderings are unambiguous.
+
+## 2.6.0
+
+### User-supplied equivalence rules
+
+- `eqsat` / `eqsat-frontier` (and the Python `eqsat`, `dbEqSat`,
+  `dbEqSatFrontier` methods) accept a rule set specification: a builtin name
+  (`default`, `params`, `simple`, `constant`, `basic`, `fun`, `merge-only`),
+  `@FILE` with one rule per line (`#` comments), or inline rules separated by
+  `;` (e.g. `"x + 0 -> x; log(exp(x)) <=> x"`). Rules are written as
+  `lhs -> rhs` (also `=>`), `lhs <=> rhs` (also `==`), with optional
+  conditions on the matched wildcards (`x / x -> 1 | isNotZero(x)`); invalid
+  specs and rules are rejected with helpful messages.
+- New Python method `dbEqSat(fname, iterations, ruleset, fitDb)`: full
+  out-of-core re-saturation against a stored e-graph. `eqsat(n, ruleset=...)`
+  gained the `ruleset` parameter. CLI: `eqsat N [RULES]`.
+- `parsePat` now uses `srtree`'s `Text.ParseRule`; pattern variables can also
+  be written as single letters (e.g. `x + 0`).
+- Requires `srtree >= 3.0.1.0`, `srtree-db >= 0.1.5.0`.
+
+## 2.5.1
+
+### Split-DB fixes
+
+- `persist`, `load`, `push-fit`, `refresh-fitness`, `eqsat`,
+  `eqsat-frontier`, and `insert` now honor a separate `fitPath` and use the
+  structure-only load/save APIs (`loadGraphLazyNoFit`, `saveGraphStructure`,
+  `pushFitSplit`) when the fit DB is a different file.
+- Fit-DB access uses `getOrCreateDatasetFit`, so fit DBs no longer gain egraph
+  structure tables.
+
+### Pattern extraction
+
+- New DB-native `pattern-instances` command and Python
+  `Reggression.patternInstances(...)`: enumerate
+  `(RootId, RootExpression, RootSize, Pattern, PatternSize, PatternCount)` rows
+  for a roots file, top-N roots, or all canonical e-classes.
+- New `getAllPatternsOnTreeBounded`: prunes patterns larger than `maxSize`
+  during enumeration, avoiding combinatorial memory blowups on large or
+  repetitive trees. `pattern-instances` supports both `minSize` and `maxSize`.
+- New `patternToString` pretty-printer; `distribution-pattern` and
+  `extract-pattern` now print `x0 + v0`-style patterns instead of constructor
+  syntax. Parameters are canonicalised with `relabelParams` before pattern
+  enumeration.
+- Requires `srtree-db >= 0.1.4.0`.
+
 ## 2.5.0
 
 ### New Features

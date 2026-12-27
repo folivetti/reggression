@@ -7,10 +7,10 @@ module Commands where
 
 import Control.Applicative ((<|>), optional)
 import Data.Attoparsec.ByteString.Char8 hiding ( match )
-import Data.Attoparsec.Expr
 import qualified Data.ByteString.Char8 as B
 import Data.Maybe
 import Text.Read ( readMaybe )
+import Data.IORef ( IORef, newIORef, readIORef, writeIORef, modifyIORef' )
 import Data.Monoid (All(..))
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
@@ -19,12 +19,12 @@ import Control.Monad ( forM_, filterM, forM, foldM, when )
 import Control.Monad.IO.Class ( liftIO )
 import Control.Exception ( bracket, bracketOnError, evaluate, try, SomeException, catch )
 import Control.DeepSeq (force)
-import Data.Char ( toUpper )
+import Data.Char ( toLower, toUpper )
 import qualified Data.Map as Map
 import qualified Data.HashMap.Strict as HM
 import qualified Data.HashSet as Set
 import qualified Data.Vector.Unboxed as VU
-import Data.List ( nub, sortOn, intercalate, isPrefixOf )
+import Data.List ( nub, nubBy, permutations, sort, sortOn, intercalate, isPrefixOf, isSuffixOf )
 import Data.Ord (Down(..))
 import Data.List.Split ( splitOn )
 import Control.Lens (over)
@@ -38,7 +38,9 @@ import Data.SRTree.Eval
 import Data.SRTree.Derivative (deriveByParam)
 import Data.SRTree.Internal (countNodes, convertProtectedOps)
 import Data.SRTree.Print hiding ( printExpr )
-import Text.ParseSR (SRAlgs(..), parseSR, Output(..), showOutput)
+import Text.ParseSR (SRAlgs(..), parseSR, parseSRWith, Output(..), showOutput)
+import Text.ParseRule (resolveRules)
+import qualified Text.ParseRule as PR
 import System.Random
 
 import Statistics.Distribution ( ContDistr(quantile) )
@@ -68,7 +70,7 @@ import qualified Data.ByteString.Lazy as BS
 
 import Database.SQLite3 ( Database, open, close )
 import Database.PostgreSQL.LibPQ ( Connection, connectdb, finish )
-import Algorithm.EqSat.Storage.SQLite ( saveGraph, loadGraphLazy, emptyPagedGraph, pushFit, refreshFitness, flushStore, createSchema, createSchemaFit )
+import Algorithm.EqSat.Storage.SQLite ( saveGraph, saveGraphStructure, loadGraphLazy, loadGraphLazyNoFit, emptyPagedGraph, pushFitFit, pushFitSplit, refreshFitness, flushStore, createSchema, createSchemaStructure, createSchemaFit )
 import Algorithm.EqSat.Storage.Postgres ()
 import Algorithm.EqSat.Storage.Backend ( SqlBackend, queryDb, runDb, SqlValue(..), sqlToText, sqlToInt, sqlToMaybeDouble )
 import Algorithm.EqSat.Storage.Import (importEqs, ImportSummary(..), recordExpressionIndex)
@@ -109,13 +111,18 @@ data Command  = Top Int Filter Criteria PatStr Bool
                 | DBEqSat String String String Int String
                 | DBEqSatFrontier String String String Int String
                 | DBInsert String String String String String
+                | DBInsertCheck String String String String String
+                  -- fname fitPath ds alg expr; returns "eid,existed(0|1)"
                 | DBSetFit String String String Int Double
                 | DBStream String String String Int
                 | DBReport String String String String String Int Bool String -- fname fitPath ds trainPath testPath eid ci lossName
                 | DBOptimize String String String String Int Bool String  -- fname fitPath ds dataPath eid ci lossName
                 | DBSubtrees String String String Int             -- fname _fitPath ds eid
-                | DBGetNExprs String String String Int Int        -- fname _fitPath ds n eid
+                | DBGetNExprs String String String Int Int String -- fname _fitPath ds n eid mode
                 | DBGetNEclasses String String String Int Int     -- fname _fitPath ds n eid
+                | DBCanonicalEid String String String Int         -- fname _fitPath ds eid
+                | DBCanonicalExprs String String String Int       -- fname _fitPath ds limit
+                | DBFittedExprs String String String Int          -- fname fitPath ds limit
                 | DBEClassTerminals String String String Int      -- fname _fitPath ds eid
                 | DBENodeInfo String String String Int            -- fname _fitPath ds eid
                 | DBTopPattern String String String Int String Bool Bool (Maybe String) Loss
@@ -125,13 +132,15 @@ data Command  = Top Int Filter Criteria PatStr Bool
                 | DBCountPat String String String String Int -- fname fitPath ds pattern n
                 | DBPatternMap String String String String Int -- fname fitPath ds pattern n
                 | DBExtractPat String String String Int     -- fname fitPath ds eid
+                | DBPatternInstances String String String Int Int Int String
+                  -- fname fitPath ds n minSize maxSize rootsFile ("-" = none)
                 | DBDistTokens String String String Int     -- fname fitPath ds n
                 | DBProfileData String String String Int String Loss  -- fname fitPath ds eid dataPath loss
                 | DBPredictionData String String String Int String Loss -- fname fitPath ds eid dataPath loss
                | ImportDB String String String String Loss String Bool
                | Import String Loss String Bool
-              | EqSatStep Int ArgOpt
-              | GetNExprs Int EClassId
+              | EqSatStep Int String ArgOpt -- n rules spec (builtin name, @FILE or inline)
+              | GetNExprs Int EClassId String -- n eid mode (off | permutations)
               | GetNEclass Int Int
               | PatternMap String (Maybe Int)
               | EClassTerminals Int
@@ -300,87 +309,87 @@ putEOL bs | B.null bs = bs
           | B.last bs == '\n' = bs
           | otherwise         = B.snoc bs '\n'
 
--- * Pattern parser (previously exported by Text.ParseSR)
-
-type ParsePat = Parser Pattern
+-- * Pattern parser (shared with srtree's Text.ParseRule)
 
 -- | parses a string representing a pattern expression (e.g. @v0 * x0 + t0@).
+-- Pattern variables can also be written as single letters (e.g. @x + 0@).
 parsePat :: B.ByteString -> Either String Pattern
-parsePat = eitherResult . (`feed` "") . parse parsePatExpr . putEOL . B.strip
-
-parsePatExpr :: ParsePat
-parsePatExpr = parsePatternExpr (prefixOps : binOps) [] var
-  where
-    prefixOps = Prelude.map (uncurry prefix)
-                [ ("id", id), ("abs", abs)
-                  , ("sinh", sinh), ("cosh", cosh), ("tanh", tanh)
-                  , ("sin", sin), ("cos", cos), ("tan", tan)
-                  , ("asinh", asinh), ("acosh", acosh), ("atanh", atanh)
-                  , ("asin", asin), ("acos", acos), ("atan", atan)
-                  , ("sqrtabs", sqrtabs'), ("sqrt", sqrt), ("cbrt", cbrt'), ("square", (**2))
-                  , ("logabs", logabs'), ("log", log), ("exp", exp), ("cube", cube'), ("recip", recip')
-                  , ("Id", id), ("Abs", abs)
-                  , ("Sinh", sinh), ("Cosh", cosh), ("Tanh", tanh)
-                  , ("Sin", sin), ("Cos", cos), ("Tan", tan)
-                  , ("ASinh", asinh), ("ACosh", acosh), ("ATanh", atanh)
-                  , ("ASin", asin), ("ACos", acos), ("ATan", atan)
-                  , ("SqrtAbs", sqrtabs'), ("Sqrt", sqrt), ("Cbrt", cbrt'), ("Square", (**2))
-                  , ("LogAbs", logabs'), ("Log", log), ("Exp", exp), ("Recip", recip'), ("Cube", cube')
-                  , ("|log|", logabs'), ("|Log|", logabs'), ("|sqrt|", sqrtabs'), ("|Sqrt|", sqrtabs')
-                  , ("√", sqrt), ("|√|", sqrtabs')
-                ]
-    binOps = [[binary "^" (**) AssocLeft], [binary "**" (**) AssocLeft]
-            , [binary "*" (*) AssocLeft, binary "/" (/) AssocLeft]
-            , [binary "+" (+) AssocLeft, binary "-" (-) AssocLeft]
-            , [binary "|**|" powabs AssocLeft], [binary "|^|" powabs AssocLeft]
-            , [binary "aq" aq AssocLeft], [binary "|/|" aq AssocLeft]
-            ]
-    powabs l r  = Fixed $ Bin PowerAbs l r
-    aq l r      = Fixed $ Bin AQ l r
-    logabs' t   = Fixed $ Uni LogAbs t
-    sqrtabs' t  = Fixed $ Uni SqrtAbs t
-    cbrt' t     = Fixed $ Uni Cbrt t
-    cube' t     = Fixed $ Uni Cube t
-    recip' t    = Fixed $ Uni Recip t
-
-    var = do char 'x'
-             ix <- decimal
-             pure $ Fixed $ Var ix
-          <|> do char 't'
-                 ix <- decimal
-                 pure $ Fixed $ Param ix
-          <|> do char 'v'
-                 ix <- decimal
-                 pure $ VarPat (toEnum $ ix+65)
-          <?> "var"
-
--- | Creates a parser for a binary operator
-binary :: B.ByteString -> (a -> a -> a) -> Assoc -> Operator B.ByteString a
-binary name fun  = Infix (do{ string (B.cons ' ' (B.snoc name ' ')) <|> string name; pure fun })
-
--- | Creates a parser for a unary function
-prefix :: B.ByteString -> (a -> a) -> Operator B.ByteString a
-prefix  name fun = Prefix (do{ string name; pure fun })
-
--- | Envelopes the parser in parens
-parens :: Parser a -> Parser a
-parens e = do{ string "("; e' <- e; string ")"; pure e' } <?> "parens"
-
-parsePatternExpr :: [[Operator B.ByteString Pattern]] -> [ParsePat -> ParsePat] -> ParsePat -> ParsePat
-parsePatternExpr table binFuns var =
-    do e <- expr
-       many1' space
-       pure e
-  where
-    term  = parens expr <|> choice (Prelude.map ($ expr) binFuns) <|> coef <|> var <?> "term"
-    expr  = buildExpressionParser table term
-    coef  = Fixed . Const <$> signed double <?> "const"
+parsePat = PR.parsePat
 
 data PrintResults = MultiExprs [(EClassId, IntMap.IntMap (Int, Int))] | SingleExpr EClassId | Counts [(Pattern, (Int, Double))] | SimpleStr String | MultiTrees [Fix SRTree] | MultiClass [[EClassId]] | NoPrint
                   -- deriving (Show)
 
 -- running
 run :: Command -> MyEGraph PrintResults
+
+-- | implementation of 'DBEqSat' with a resolved rule set
+runDBEqSat :: String -> String -> String -> Int -> String -> [Rule] -> MyEGraph PrintResults
+runDBEqSat fname fitPath ds iters rs rules = do
+  let split = isSplitPath fname fitPath
+  r <- liftIO $ withBackend fname $ \db -> do
+        er <- if split
+                then loadGraphLazyNoFit db 50000 100000 100000
+                else do dsid <- Q.getOrCreateDataset db ds
+                        loadGraphLazy db dsid 50000 100000 100000
+        case er of
+          Left err -> pure (Left err)
+          Right eg -> do
+            -- cost/best are not persisted: recompute them first so rewrites
+            -- operate on valid per-class data (imported DBs carry defaults).
+            let go g = execStateT (runEqSat myCost rules iters) g
+            eg' <- go eg
+            flushStore eg'
+            sr <- if split
+                    then saveGraphStructure db eg'
+                    else do dsid <- Q.getOrCreateDataset db ds
+                            saveGraph db dsid eg'
+            case sr of
+              Left err -> pure (Left ("saveGraph failed: " <> err))
+              Right () -> do
+                -- a full pass re-saturated everything: clear any frontier marks
+                case _classStore eg' of
+                  Nothing -> pure ()
+                  Just h  -> liftIO (cpsEndFrontier h)
+                pure (Right ())
+  pure . SimpleStr $ case r of
+    Left err -> "db-eqsat failed: " <> err
+    Right () -> "db-eqsat applied " <> show iters <> " iteration(s) of '"
+                  <> (if null rs then "default" else rs) <> "' on " <> fname
+
+
+-- | implementation of 'DBEqSatFrontier' with a resolved rule set
+runDBEqSatFrontier :: String -> String -> String -> Int -> String -> [Rule] -> MyEGraph PrintResults
+runDBEqSatFrontier fname fitPath ds iters rs rules = do
+  let split = isSplitPath fname fitPath
+  r <- liftIO $ withBackend fname $ \db -> do
+        er <- if split
+                then loadGraphLazyNoFit db 50000 100000 100000
+                else do dsid <- Q.getOrCreateDataset db ds
+                        loadGraphLazy db dsid 50000 100000 100000
+        case er of
+          Left err -> pure (Left err)
+          Right eg -> case _classStore eg of
+            Nothing -> pure (Left "db-eqsat-frontier requires a paged graph")
+            Just h  -> do
+              n0 <- length <$> loadFrontierRows db
+              liftIO (cpsBeginFrontier h)
+              eg' <- execStateT (runEqSat myCost rules iters) eg
+              liftIO (cpsEndFrontier h)
+              flushStore eg'
+              sr <- if split
+                      then saveGraphStructure db eg'
+                      else do dsid <- Q.getOrCreateDataset db ds
+                              saveGraph db dsid eg'
+              pure $ case sr of
+                Left err -> Left ("saveGraph failed: " <> err)
+                Right () -> Right n0
+  pure . SimpleStr $ case r of
+    Left err -> "db-eqsat-frontier failed: " <> err
+    Right n0 -> "db-eqsat-frontier re-saturated " <> show n0
+                  <> " frontier class(es) in " <> show iters
+                  <> " iteration(s) of '"
+                  <> (if null rs then "default" else rs) <> "' on " <> fname
+
 
 -- | Grid-scan profile for a single parameter.
 -- For each grid point, fixes the parameter and re-optimizes nuisance params.
@@ -589,6 +598,15 @@ ciCells :: Int -> [(Double, Double)] -> [String]
 ciCells nP pairs =
   concat [ [show l, show h] | (l, h) <- pairs ] <> Prelude.replicate (2 * (nP - length pairs)) ""
 
+-- | Effective fit DB path. An empty argument means legacy combined mode: fit
+-- lives in the egraph DB itself.
+effectiveFitPath :: String -> String -> String
+effectiveFitPath fname fitPath = if null fitPath then fname else fitPath
+
+-- | Whether the fit data lives in a different DB from the structure.
+isSplitPath :: String -> String -> Bool
+isSplitPath fname fitPath = not (null fitPath) && fitPath /= fname
+
 run (Top n filters criteria NoPat ci) = do
    let getFun = if criteria == ByFitness then getTopFitEClassThat else getTopDLEClassThat
    ids <- getFun n filters
@@ -720,12 +738,26 @@ run (Load fname) = do
 
 run (Persist fname fitPath ds) = do
   eg <- get
-  r  <- liftIO $ withBackend fname $ \db -> do
-         dsid <- Q.getOrCreateDataset db ds
-         saveGraph db dsid eg
+  let fp = effectiveFitPath fname fitPath
+  r  <- liftIO $
+    if not (isSplitPath fname fitPath)
+      then withBackend fname $ \db -> do
+             dsid <- Q.getOrCreateDataset db ds
+             saveGraph db dsid eg
+      else
+        withBackend fname $ \egdb ->
+          withBackend fp $ \fitdb -> do
+            re <- saveGraphStructure egdb eg
+            case re of
+              Left err -> pure (Left err)
+              Right () -> do
+                dsid <- Q.getOrCreateDatasetFit fitdb ds
+                pushFitSplit egdb fitdb dsid eg
+                pure (Right ())
   pure . SimpleStr $ case r of
     Left err -> "persist failed: " <> err
     Right () -> "e-graph persisted to " <> fname
+                  <> (if isSplitPath fname fitPath then " (fit: " <> fp <> ")" else "")
 
 run (LoadDB fname fitPath ds) = do
   -- NB: keep the DB connection alive.  loadGraphLazy builds a paged
@@ -736,9 +768,18 @@ run (LoadDB fname fitPath ds) = do
   -- bracketOnError closes only on failure; on success the connection is owned
   -- by the e-graph (via '_classStore') and is finalised when the graph is
   -- replaced/GC'd.
-  r <- liftIO $ withBackendKeepOpen fname $ \db -> do
-         dsid <- Q.getOrCreateDataset db ds
-         loadGraphLazy db dsid 50000 100000 100000
+  let fp = effectiveFitPath fname fitPath
+  r <- liftIO $ withBackendKeepOpen fname $ \db ->
+         if not (isSplitPath fname fitPath)
+           then do dsid <- Q.getOrCreateDataset db ds
+                   loadGraphLazy db dsid 50000 100000 100000
+           else do
+             er <- loadGraphLazyNoFit db 50000 100000 100000
+             case er of
+               Left err -> pure (Left err)
+               Right eg -> withBackend fp $ \fitDb -> do
+                 dsid <- Q.getOrCreateDatasetFit fitDb ds
+                 refreshFitness fitDb dsid eg
   case r of
     Left err -> pure . SimpleStr $ "db-load failed: " <> err
     Right eg -> do
@@ -750,7 +791,8 @@ run (LoadDB fname fitPath ds) = do
       -- class through the paged store and stays memory-bounded.
       recalculateBestAllStream myCost
       flushGraphStore
-      pure (SimpleStr ("e-graph loaded from " <> fname))
+      pure (SimpleStr ("e-graph loaded from " <> fname
+                        <> (if isSplitPath fname fitPath then " (fit: " <> fp <> ")" else "")))
 
 run (DBTop fname fitPath ds n varnames rawFilters ci mData loss) = do
 
@@ -771,7 +813,7 @@ run (DBTop fname fitPath ds n varnames rawFilters ci mData loss) = do
 
   -- Get dataset ID and top-N from fit DB (with SQL filters if any)
   (dsid, top) <- liftIO $ withBackend fitPath $ \fitDb -> do
-    dsid <- Q.getOrCreateDataset fitDb ds
+    dsid <- Q.getOrCreateDatasetFit fitDb ds
     top  <- if null sqlFilters
             then Q.topN fitDb dsid fetchN
             else Q.topNFiltered fitDb dsid fetchN sqlFilters
@@ -891,7 +933,7 @@ run (DBPareto fname fitPath ds ci byFitness mData loss) = do
         else pure (Prelude.replicate (length eids) Nothing)
       thetaMap <- if ci && not (null eids)
         then liftIO $ withBackend fitPath $ \fitDb -> do
-          dsid <- Q.getOrCreateDataset fitDb ds
+          dsid <- Q.getOrCreateDatasetFit fitDb ds
           let inClause = "(" <> T.pack (intercalate "," (map show eids)) <> ")"
           thRows <- queryDb fitDb
             ("SELECT eid, theta FROM dataset_fit WHERE dataset_id = ? AND eid IN " <> inClause)
@@ -924,51 +966,38 @@ run (DBPareto fname fitPath ds ci byFitness mData loss) = do
 
 run (PushFit fname fitPath ds) = do
   eg <- get
-  liftIO $ withBackend fname $ \db -> do
-         dsid <- Q.getOrCreateDataset db ds
-         pushFit db dsid eg
-  pure . SimpleStr $ "dataset_fit table written to " <> fname
+  let fp = effectiveFitPath fname fitPath
+  if isSplitPath fname fitPath
+    then liftIO $ withBackend fname $ \egdb ->
+           withBackend fp $ \fitdb -> do
+             dsid <- Q.getOrCreateDatasetFit fitdb ds
+             pushFitSplit egdb fitdb dsid eg
+    else liftIO $ withBackend fp $ \db -> do
+           dsid <- Q.getOrCreateDatasetFit db ds
+           pushFitFit db dsid eg
+  pure . SimpleStr $ "dataset_fit table written to " <> fp
 
 run (RefreshFit fname fitPath ds) = do
   eg <- get
-  r  <- liftIO $ withBackend fname $ \db -> do
-         dsid <- Q.getOrCreateDataset db ds
+  let fp = effectiveFitPath fname fitPath
+  r  <- liftIO $ withBackend fp $ \db -> do
+         dsid <- Q.getOrCreateDatasetFit db ds
          refreshFitness db dsid eg
   case r of
     Left err -> pure . SimpleStr $ "db-refresh-fitness failed: " <> err
     Right eg' -> do put eg'
                     rebuildAllRanges
-                    pure (SimpleStr ("fitness refreshed from " <> fname))
+                    pure (SimpleStr ("fitness refreshed from " <> fp))
 
 -- | Run equality saturation entirely against a lazily loaded (out-of-core) graph.
 -- The e-graph stays paged: only the structural indexes are resident, every
 -- e-class body is streamed through the store, and class bodies never all live in
 -- memory at once. The rewritten graph is written back with 'saveGraph'.
 run (DBEqSat fname fitPath ds iters rs) = do
-  let rules = case rs of
-               "params" -> rewritesParams
-               _        -> rewrites
-  r <- liftIO $ withBackend fname $ \db -> do
-        dsid <- Q.getOrCreateDataset db ds
-        er <- loadGraphLazy db dsid 50000 100000 100000
-        case er of
-          Left err -> pure (Left err)
-          Right eg -> do
-            -- cost/best are not persisted: recompute them first so rewrites
-            -- operate on valid per-class data (imported DBs carry defaults).
-            let go g = execStateT (runEqSat myCost rules iters) g
-            eg' <- go eg
-            flushStore eg'
-            saveGraph db dsid eg'
-            -- a full pass re-saturated everything: clear any frontier marks
-            case _classStore eg' of
-              Nothing -> pure ()
-              Just h  -> liftIO (cpsEndFrontier h)
-            pure (Right ())
-  pure . SimpleStr $ case r of
-    Left err -> "db-eqsat failed: " <> err
-    Right () -> "db-eqsat applied " <> show iters <> " iteration(s) of '"
-                  <> (if null rs then "default" else rs) <> "' on " <> fname
+  erules <- liftIO $ resolveRules rs
+  case erules of
+    Left err    -> pure . SimpleStr $ "db-eqsat failed: " <> err
+    Right rules -> runDBEqSat fname fitPath ds iters rs rules
 
 -- | Re-saturate only the frontier: e-classes that have been created or merged
 -- since the last re-saturation pass (tracked by the write-through into the
@@ -977,77 +1006,35 @@ run (DBEqSat fname fitPath ds iters rs) = do
 -- frontier afterwards. O(1) memory, paged. The pure in-memory eggp loop and a
 -- full 'dbEqSat' are unaffected.
 run (DBEqSatFrontier fname fitPath ds iters rs) = do
-  let rules = case rs of
-               "params" -> rewritesParams
-               _        -> rewrites
-  r <- liftIO $ withBackend fname $ \db -> do
-        dsid <- Q.getOrCreateDataset db ds
-        er <- loadGraphLazy db dsid 50000 100000 100000
-        case er of
-          Left err -> pure (Left err)
-          Right eg -> case _classStore eg of
-            Nothing -> pure (Left "db-eqsat-frontier requires a paged graph")
-            Just h  -> do
-              n0 <- length <$> loadFrontierRows db
-              liftIO (cpsBeginFrontier h)
-              eg' <- execStateT (runEqSat myCost rules iters) eg
-              liftIO (cpsEndFrontier h)
-              flushStore eg'
-              saveGraph db dsid eg'
-              pure (Right n0)
-  pure . SimpleStr $ case r of
-    Left err -> "db-eqsat-frontier failed: " <> err
-    Right n0 -> "db-eqsat-frontier re-saturated " <> show n0
-                  <> " frontier class(es) in " <> show iters
-                  <> " iteration(s) of '"
-                  <> (if null rs then "default" else rs) <> "' on " <> fname
+  erules <- liftIO $ resolveRules rs
+  case erules of
+    Left err    -> pure . SimpleStr $ "db-eqsat-frontier failed: " <> err
+    Right rules -> runDBEqSatFrontier fname fitPath ds iters rs rules
 
--- | Local eggp delta: insert a single expression into the DB-backed (paged)
--- graph. Its subgraph is written through (content-addressed: existing
--- subexpressions dedup against the live tables) and every genuinely-new class is
--- marked as part of the re-saturation frontier, so a later 'dbEqSatFrontier'
--- re-saturates only what changed. The root e-class id is returned (symmetric
--- with the in-memory 'insert') so the eggp loop can track / evaluate it, and the
--- expression is recorded in @expression_index@ (item: "was this seen?").
--- O(subgraph) work, O(1) memory.
+-- | Insert an expression (returns the root e-class id). See 'dbInsertImpl'.
 run (DBInsert fname fitPath ds alg expr) = do
-  let etree = parseSR (algToAlgs alg) "" False (B.pack expr)
-  r <- liftIO $ case etree of
-    Left _     -> pure (Left "no parse")
-    Right tree -> do
-      dsid <- withBackend fitPath $ \fitDb -> Q.getOrCreateDataset fitDb ds
-      withBackend fname $ \db -> do
-        -- ensure the egraph tables (enode, eclass_node, ...) exist on the egraph
-        -- DB. With a separate fit DB this is required before the first insert,
-        -- because node insertion dedupes against eclass_node.
-        createSchema db
-        er <- loadGraphLazy db dsid 50000 100000 100000
-        -- no e-graph stored yet: seed an empty paged graph so the first insert
-        -- works (subsequent inserts load the now-existing graph).
-        eg0 <- case er of
-          Left _  -> emptyPagedGraph db 50000 100000 100000
-          Right eg -> pure eg
-        case _classStore eg0 of
-          Nothing -> pure (Left "db-insert requires a paged graph")
-          Just _  -> do
-            (eid, eg') <- runStateT (fromTree myCost tree) eg0
-            flushStore eg'
-            saveGraph db dsid eg'
-            -- saveGraph creates the egraph schema, so the egraph DB now has the
-            -- eclass_node table recordExpressionIndex reads; the expression_index
-            -- row itself goes to the fit DB (which may be a separate file).
-            withBackend fitPath $ \fitDb -> recordExpressionIndex db fitDb dsid eid
-            pure (Right eid)
+  r <- dbInsertImpl fname fitPath ds alg expr
   pure . SimpleStr $ case r of
-    Left err  -> "db-insert failed: " <> err
-    Right eid -> show eid
+    Left err      -> "db-insert failed: " <> err
+    Right (eid,_) -> show eid
+
+-- | Like 'DBInsert', but also reports whether the expression already existed:
+-- \"EID,1\" when the root e-class was already in the graph, \"EID,0\" when it
+-- was created by this call. No fitting/evaluation is performed.
+run (DBInsertCheck fname fitPath ds alg expr) = do
+  r <- dbInsertImpl fname fitPath ds alg expr
+  pure . SimpleStr $ case r of
+    Left err -> "db-insert failed: " <> err
+    Right (eid, existed) ->
+      show eid <> "," <> (if existed then "1" else "0")
 
 -- | Set the fitness of a single e-class in @dataset_fit@, so a newly-inserted
 -- DB expression (see 'DBInsert') can be ranked by the query layer once the eggp
 -- loop has evaluated it. Writes only that class's row (structure untouched).
 run (DBSetFit fname fitPath ds eid fit) =
-  liftIO $ withBackend fitPath $ \db -> do
-    dsid <- Q.getOrCreateDataset db ds
+  let fp = effectiveFitPath fname fitPath
+  in liftIO $ withBackend fp $ \db -> do
+    dsid <- Q.getOrCreateDatasetFit db ds
     Q.writeDatasetFit db dsid eid (Just fit) Nothing "" 0
     pure (SimpleStr ("db-set-fit " <> show eid <> " <- " <> show fit))
 
@@ -1083,7 +1070,7 @@ run (DBReport fname fitPath ds trainPath testPath eid ci lossName) = do
 
   -- fitness + theta from the dataset's fit table
   (mFit, thetaText) <- liftIO $ withBackend fitPath $ \fitDb -> do
-    dsid <- Q.getOrCreateDataset fitDb ds
+    dsid <- Q.getOrCreateDatasetFit fitDb ds
     rows <- queryDb fitDb
       "SELECT fitness, dl, size, theta FROM dataset_fit WHERE dataset_id = ? AND eid = ?"
       [SqlInteger (fromIntegral dsid), SqlInteger (fromIntegral eid)]
@@ -1177,7 +1164,7 @@ run (DBProfileData fname fitPath ds eid dataPath loss) = do
     Just tree0 -> do
       -- Get theta from fit DB
       thetaText <- liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         rows <- queryDb fitDb
           "SELECT theta FROM dataset_fit WHERE dataset_id = ? AND eid = ?"
           [SqlInteger (fromIntegral dsid), SqlInteger (fromIntegral eid)]
@@ -1259,7 +1246,7 @@ run (DBPredictionData fname fitPath ds eid dataPath loss) = do
     Nothing -> pure . SimpleStr $ "extraction failed for e-class " <> show eid
     Just tree0 -> do
       thetaText <- liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         rows <- queryDb fitDb
           "SELECT theta FROM dataset_fit WHERE dataset_id = ? AND eid = ?"
           [SqlInteger (fromIntegral dsid), SqlInteger (fromIntegral eid)]
@@ -1355,7 +1342,7 @@ run (DBOptimize fname fitPath ds dataPath eid ci lossName) = do
           thetaText = T.pack (serializeTheta thetas)
       -- Write to dataset_fit
       liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         Q.writeDatasetFit fitDb dsid eid (Just fitness) Nothing thetaText 0
       pure $ SimpleStr ("optimized e-class " <> show eid <> ": fitness=" <> show fitness)
 
@@ -1367,17 +1354,19 @@ run (DBSubtrees fname fitPath ds eid) = do
 
 -- | DB-native getNExprs: extract up to N expression variants from a single
 -- e-class by reading its page and iterating over e-nodes.
-run (DBGetNExprs fname fitPath ds n eid) = do
-  exprs <- liftIO $ withBackend fname $ \db -> do
-    mPage <- readPage db eid
-    case mPage of
-      Nothing -> pure []
-      Just page -> do
-        let ec = decode page :: EClass
-            nodes = Prelude.take n $ Set.toList (_eNodes ec)
-        forM nodes $ \en -> extractTreeFromNode db IntSet.empty 0 en
-  let rows = [showExpr t | Just t <- exprs]
-  pure . SimpleStr $ intercalate "\n" ("Expression" : rows)
+run (DBGetNExprs fname fitPath ds n eid opts) =
+  case parseDisplayArgs (words opts) of
+    Left err -> pure . SimpleStr $ "getNExprs failed: " <> err
+    Right (perm, asDiv, asSqr, mlen) -> do
+      ts <- liftIO $ withBackend fname $ \db -> extractNFromDB db n mlen 15 eid
+      let exprs = nubByKey showExpr ts
+          -- permutations can change the printed size (a division moved to
+          -- the head of a product adds its `1` placeholder), so the variants
+          -- are re-checked against maxlen
+          rows = nubByKey id [showExprOpts asDiv asSqr t
+                             | t <- permuteSumMul perm exprs
+                             , mlen <= 0 || exprSize t <= mlen]
+      pure . SimpleStr $ intercalate "\n" ("Expression" : rows)
 
 -- | DB-native getNEclasses: like getNExprs but returns e-class ID sets.
 run (DBGetNEclasses fname fitPath ds n eid) = do
@@ -1393,6 +1382,69 @@ run (DBGetNEclasses fname fitPath ds n eid) = do
           pure ids
   let rows = [intercalate "," (map show ids) | ids <- eclassSets]
   pure . SimpleStr $ intercalate "\n" ("EClassIds" : rows)
+
+-- | Resolve an e-class id to its canonical representative. Useful after
+-- equality saturation has merged classes.
+run (DBCanonicalEid fname _fitPath _ds eid) = do
+  r <- liftIO $ withBackend fname $ \db -> do
+         rows <- queryDb db "SELECT canonical FROM eclass WHERE eid = ?"
+                           [SqlInteger (fromIntegral eid)]
+         pure $ case rows of
+           [[c]] -> Just (sqlToInt c)
+           _     -> Nothing
+  pure . SimpleStr $ case r of
+    Nothing    -> "e-class " <> show eid <> " not found"
+    Just canon -> show canon
+
+-- | Enumerate canonical e-classes and their best expression:
+-- @Id,Expression,Size,Key@. A non-positive limit means all canonical classes.
+-- `Key` is a commutative/associative canonical key (see 'canonicalKey'), so
+-- it can be joined across independently built e-graphs.
+run (DBCanonicalExprs fname _fitPath _ds limit) = do
+  entries <- liftIO $ withBackend fname $ \db -> do
+    rows <- queryDb db
+      "SELECT eid FROM eclass WHERE canonical = eid ORDER BY eid" []
+    let eids = [ sqlToInt e | [e] <- rows ]
+        selected = if limit > 0 then Prelude.take limit eids else eids
+    forM selected $ \eid -> do
+      mTree <- extractBestFromDB db eid
+      pure $ case mTree of
+        Nothing -> Nothing
+        Just tree ->
+          let t = relabelParams tree
+          in Just (eid, showExpr t, countNodes t, canonicalKey t)
+  let header = "Id,Expression,Size,Key"
+      body = [ show eid <> "," <> expr <> "," <> show sz <> "," <> key
+             | Just (eid, expr, sz, key) <- entries ]
+  pure . SimpleStr $ intercalate "\n" (header : body)
+
+-- | Enumerate fitted e-classes with their best expression and fitness:
+-- @Id,Expression,Fitness,Key@. The key is canonical across databases.
+run (DBFittedExprs fname fitPath ds limit) = do
+  fits <- liftIO $ withBackend fitPath $ \fitDb -> do
+    mds <- Q.datasetId fitDb ds
+    case mds of
+      Nothing   -> pure []
+      Just dsid -> do
+        rows <- queryDb fitDb
+          "SELECT eid, fitness FROM dataset_fit \
+          \WHERE dataset_id = ? AND fitness IS NOT NULL ORDER BY eid"
+          [SqlInteger (fromIntegral dsid)]
+        pure [ (sqlToInt e, f)
+             | [e, fv] <- rows
+             , Just f <- [sqlToMaybeDouble fv] ]
+  entries <- liftIO $ withBackend fname $ \db ->
+    forM (if limit > 0 then Prelude.take limit fits else fits) $ \(eid, fit) -> do
+      mTree <- extractBestFromDB db eid
+      pure $ case mTree of
+        Nothing -> Nothing
+        Just tree ->
+          let t = relabelParams tree
+          in Just (eid, showExpr t, fit, canonicalKey t)
+  let header = "Id,Expression,Fitness,Key"
+      body = [ show eid <> "," <> expr <> "," <> show fit <> "," <> key
+             | Just (eid, expr, fit, key) <- entries ]
+  pure . SimpleStr $ intercalate "\n" (header : body)
 
 -- | DB-native eclass-terminals: walk all e-nodes in a class and collect
 -- unique terminals (Var, Param, Const) with cycle detection.
@@ -1445,7 +1497,7 @@ run (DBTopPattern fname fitPath ds n patStr isRoot negate ci loss) = do
       let multiplier = 10
           m = n * multiplier
       candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         Q.topN fitDb dsid m
       -- 3. Check each candidate: extract its best tree and match against pattern
       matches <- liftIO $ withBackend fname $ \egDb ->
@@ -1474,7 +1526,7 @@ run (DBTopPattern fname fitPath ds n patStr isRoot negate ci loss) = do
         Nothing -> pure ([], Nothing)
         Just dataPath -> do
           tm <- liftIO $ withBackend fitPath $ \fitDb -> do
-            dsid <- Q.getOrCreateDataset fitDb ds
+            dsid <- Q.getOrCreateDatasetFit fitDb ds
             let eids = map (\(eid,_,_,_) -> eid) rows
                 inClause = "(" <> T.pack (intercalate "," (map show eids)) <> ")"
             thRows <- queryDb fitDb
@@ -1543,7 +1595,7 @@ run (ImportDB fname fitPath eqs ds dist varnames params) = do
     withBackend fname $ \egDb ->
       withBackend fitPath $ \fitDb -> do
         createSchemaFit fitDb
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         copyFitRows egDb dsid fitDb dsid
   pure . SimpleStr $ case r of
     Left err -> "db-import failed: " <> err
@@ -1627,17 +1679,28 @@ run (EClassTerminals eid) = do
 
 --run (EqSatStep n dataInfo) = do (forM rewrites $ \r -> runEqSat myCost [r] n) >> refitChanged dataInfo
 --                                pure NoPrint
-run (EqSatStep n dataInfo) = do createDB 
-                                forM_ [1..n] $ \_ -> (do runEqSat myCost rewrites 1
-                                                         createDB
-                                                         -- durable commit point: write back any
-                                                         -- dirty e-class pages (no-op unless paged)
-                                                         flushGraphStore)
-                                refitChanged dataInfo
-                                pure NoPrint
+run (EqSatStep n rs dataInfo) = do
+  erules <- liftIO $ resolveRules rs
+  case erules of
+    Left err -> pure . SimpleStr $ "eqsat failed: " <> err
+    Right rules -> do createDB
+                      forM_ [1..n] $ \_ -> (do runEqSat myCost rules 1
+                                               createDB
+                                               -- durable commit point: write back any
+                                               -- dirty e-class pages (no-op unless paged)
+                                               flushGraphStore)
+                      refitChanged dataInfo
+                      pure NoPrint
 
-run (GetNExprs n eid) = do ts <- getNExpressionsFrom n eid
-                           pure $ MultiTrees ts
+run (GetNExprs n eid opts) =
+  case parseDisplayArgs (words opts) of
+    Left err -> pure . SimpleStr $ "getNExprs failed: " <> err
+    Right (perm, asDiv, asSqr, mlen)
+      | asDiv || asSqr -> pure . SimpleStr $
+          "getNExprs failed: the div and sqr display options are only supported by the DB-native getNExprs"
+      | otherwise -> do ts <- getNExpressionsFrom n mlen eid
+                        pure $ MultiTrees [ t | t <- permuteSumMul perm ts
+                                             , mlen <= 0 || exprSize t <= mlen ]
 
 run (GetNEclass n eid) = do
   ids <- getNEclassFrom n eid
@@ -1652,18 +1715,18 @@ run (GetNEclass n eid) = do
 run (DBDistribution fname fitPath ds n) = do
   let n' = clampN n
   candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-    dsid <- Q.getOrCreateDataset fitDb ds
+    dsid <- Q.getOrCreateDatasetFit fitDb ds
     Q.topN fitDb dsid n'
   results <- liftIO $ withBackend fname $ \egDb ->
     fmap (Map.unionsWith addTuple) $ forM candidates $ \(eid, fit) -> do
       mTree <- extractBestFromDB egDb eid
       case mTree of
         Nothing -> pure Map.empty
-        Just tree -> pure $ Map.map (, fit) (getAllPatternsOnTree tree)
+        Just tree -> pure $ Map.map (, fit) (getAllPatternsOnTree (relabelParams tree))
   let averaged = Map.map (\(v1, v2) -> (v1, v2 / fromIntegral v1)) results
       sorted = sortOn (Down . snd . snd) (Map.toList averaged)
       header = "Pattern,Count,AvgFitness"
-      body = [ show p <> "," <> show cnt <> "," <> show avgFit
+      body = [ patternToString p <> "," <> show cnt <> "," <> show avgFit
              | (p, (cnt, avgFit)) <- sorted ]
   pure . SimpleStr $ intercalate "\n" (header : body)
 
@@ -1671,7 +1734,7 @@ run (DBDistribution fname fitPath ds n) = do
 run (DBModularity fname fitPath ds n) = do
   let n' = clampN n
   candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-    dsid <- Q.getOrCreateDataset fitDb ds
+    dsid <- Q.getOrCreateDatasetFit fitDb ds
     Q.topN fitDb dsid n'
   freqMap <- liftIO $ withBackend fname $ \egDb ->
     foldM (\acc (eid, _) -> do
@@ -1691,7 +1754,7 @@ run (DBCountPat fname fitPath ds patStr n) = do
     Left _ -> pure . SimpleStr $ "no parse for " <> patStr
     Right pat -> do
       candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         Q.topN fitDb dsid n'
       count <- liftIO $ withBackend fname $ \egDb ->
         foldM (\acc (eid, _) -> do
@@ -1713,7 +1776,7 @@ run (DBPatternMap fname fitPath ds patStr n) = do
     Right pat -> do
       let wildcards = collectWildcards pat
       candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-        dsid <- Q.getOrCreateDataset fitDb ds
+        dsid <- Q.getOrCreateDatasetFit fitDb ds
         Q.topN fitDb dsid n'
       matches <- liftIO $ withBackend fname $ \egDb ->
         fmap catMaybes $ forM candidates $ \(eid, fit) -> do
@@ -1743,18 +1806,67 @@ run (DBExtractPat fname fitPath ds eid) = do
   mTree <- liftIO $ withBackend fname $ \db -> extractBestFromDB db eid
   case mTree of
     Nothing -> pure . SimpleStr $ "e-class " <> show eid <> " not found or extraction failed"
-    Just tree -> do
-      let pats = getAllPatternsOnTree tree
+    Just tree0 -> do
+      let tree = relabelParams tree0
+          pats = getAllPatternsOnTree tree
           sorted = sortOn (Down . snd) (Map.toList pats)
           header = "Pattern,Count"
-          body = [ show p <> "," <> show c | (p, c) <- sorted ]
+          body = [ patternToString p <> "," <> show c | (p, c) <- sorted ]
       pure . SimpleStr $ intercalate "\n" (header : body)
+
+-- | DB-native pattern-instances: enumerate patterns for many roots.
+-- Emits one row per (root e-class, pattern) occurrence. Roots come from a
+-- roots file (one e-id per line, "-" = none), or the top-N e-classes of a
+-- dataset, or every canonical e-class when n = 0.
+run (DBPatternInstances fname fitPath ds n minSize maxSize rootsFile) = do
+  roots <- liftIO $
+    if not (null rootsFile) && rootsFile /= "-"
+      then do
+        content <- readFile rootsFile
+        pure $ catMaybes
+          [ readMaybe (T.unpack (T.strip (T.pack l))) :: Maybe Int
+          | l <- lines content ]
+      else if n > 0
+        then withBackend fitPath $ \fitDb -> do
+               dsid <- Q.getOrCreateDatasetFit fitDb ds
+               map fst <$> Q.topN fitDb dsid (clampN n)
+        else withBackend fname $ \db -> do
+               rows <- queryDb db
+                 "SELECT eid FROM eclass WHERE canonical = eid ORDER BY eid" []
+               pure [ sqlToInt r | [r] <- rows ]
+  let minSz = max 1 minSize
+      maxSz = maxSize
+  rows <- liftIO $ withBackend fname $ \egDb ->
+    fmap concat $ forM roots $ \eid -> do
+      mTree <- extractBestFromDB egDb eid
+      case mTree of
+        Nothing -> pure []
+        Just tree0 -> do
+          let tree = relabelParams tree0
+              expr = showExpr tree
+              sz   = countNodes tree
+              pats = Map.toList (getAllPatternsOnTreeBounded maxSz tree)
+          pure
+            [ [show eid, quoteCSV expr, show sz, patternToString pat,
+               show (lenPat pat), show cnt]
+            | (pat, cnt) <- pats
+            , lenPat pat >= minSz
+            , maxSz <= 0 || lenPat pat <= maxSz
+            , pat /= VarPat 'A'
+            ]
+  let header = "RootId,RootExpression,RootSize,Pattern,PatternSize,PatternCount"
+      body = map (intercalate ",") rows
+  pure . SimpleStr $ intercalate "\n" (header : body)
+  where
+    quoteCSV x = "\"" <> concatMap esc x <> "\""
+    esc '"' = "\"\""
+    esc c   = [c]
 
 -- | DB-native distributionOfTokens: count token frequencies in top-N expressions.
 run (DBDistTokens fname fitPath ds n) = do
   let n' = clampN n
   candidates <- liftIO $ withBackend fitPath $ \fitDb -> do
-    dsid <- Q.getOrCreateDataset fitDb ds
+    dsid <- Q.getOrCreateDatasetFit fitDb ds
     Q.topN fitDb dsid n'
   results <- liftIO $ withBackend fname $ \egDb ->
     fmap (Map.unionsWith addTuple) $ forM candidates $ \(eid, fit) -> do
@@ -1768,6 +1880,64 @@ run (DBDistTokens fname fitPath ds n) = do
       body = [ show t <> "," <> show cnt <> "," <> show avgFit
              | (t, (cnt, avgFit)) <- sorted ]
   pure . SimpleStr $ intercalate "\n" (header : body)
+
+-- | Local eggp delta: insert a single expression into the DB-backed (paged)
+-- graph. Its subgraph is written through (content-addressed: existing
+-- subexpressions dedup against the live tables) and every genuinely-new class is
+-- marked as part of the re-saturation frontier, so a later 'dbEqSatFrontier'
+-- re-saturates only what changed. The root e-class id is returned (symmetric
+-- with the in-memory 'insert') so the eggp loop can track / evaluate it, and the
+-- expression is recorded in @expression_index@ (item: "was this seen?").
+-- O(subgraph) work, O(1) memory.
+--
+-- Also reports whether the root e-class already existed before this call
+-- (i.e. the expression was structurally present in the graph). It does not
+-- fit/evaluate anything.
+dbInsertImpl :: String -> String -> String -> String -> String
+             -> MyEGraph (Either String (EClassId, Bool))
+dbInsertImpl fname fitPath ds alg expr = do
+  let (algs, relabel) = parseInsertAlg alg
+      etree = parseSRWith relabel algs "" False (B.pack expr)
+      fp = effectiveFitPath fname fitPath
+      split = isSplitPath fname fitPath
+  liftIO $ case etree of
+    Left _     -> pure (Left "no parse")
+    Right tree -> do
+      dsid <- withBackend fp $ \fitDb -> Q.getOrCreateDatasetFit fitDb ds
+      withBackend fname $ \db -> do
+        -- Ensure the egraph tables exist on the egraph DB. With a separate fit
+        -- DB this is required before the first insert, because node insertion
+        -- dedupes against eclass_node. Split mode creates structure only.
+        if split then createSchemaStructure db else createSchema db
+        er <- if split
+                then loadGraphLazyNoFit db 50000 100000 100000
+                else loadGraphLazy db dsid 50000 100000 100000
+        -- no e-graph stored yet: seed an empty paged graph so the first insert
+        -- works (subsequent inserts load the now-existing graph).
+        eg0 <- case er of
+          Left _  -> emptyPagedGraph db 50000 100000 100000
+          Right eg -> pure eg
+        case _classStore eg0 of
+          Nothing -> pure (Left "db-insert requires a paged graph")
+          Just _  -> do
+            -- E-class ids are allocated monotonically from '_nextId'. A root
+            -- id below the pre-insert watermark already existed; a new root
+            -- receives the current watermark (or higher).
+            let nextBefore = _nextId (_eDB eg0)
+            (eid, eg') <- runStateT (fromTree myCost tree) eg0
+            let existed = eid < nextBefore
+            flushStore eg'
+            sr <- if split
+                    then saveGraphStructure db eg'
+                    else saveGraph db dsid eg'
+            case sr of
+              Left err -> pure (Left err)
+              Right () -> do
+                -- The egraph DB now has the eclass_node table
+                -- recordExpressionIndex reads; the expression_index row itself
+                -- goes to the fit DB (which may be a separate file).
+                withBackend fp $ \fitDb -> recordExpressionIndex db fitDb dsid eid
+                pure (Right (eid, existed))
 
 -- | Helper: add tuples element-wise
 addTuple :: (Int, Double) -> (Int, Double) -> (Int, Double)
@@ -1863,6 +2033,28 @@ canonicalEidDB db = go (0 :: Int)
             [[c]] | sqlToInt c /= eid -> go (k + 1) (sqlToInt c)
             _                         -> pure eid
 
+-- | Canonical key for cross-database expression joins. Parameters are expected
+-- to be relabelled first (see 'DBCanonicalExprs'), and Add/Mul operands are
+-- flattened, sorted, and printed in a fixed order so independent e-graphs with
+-- different e-class ids/operand orders produce the same key.
+canonicalKey :: Fix SRTree -> String
+canonicalKey t@(Fix (Bin Add _ _)) =
+  "bAdd(" <> intercalate ";" (sort (map canonicalKey (flattenCommutative Add t))) <> ")"
+canonicalKey t@(Fix (Bin Mul _ _)) =
+  "bMul(" <> intercalate ";" (sort (map canonicalKey (flattenCommutative Mul t))) <> ")"
+canonicalKey (Fix (Bin op l r)) =
+  "b" <> show op <> "(" <> canonicalKey l <> ";" <> canonicalKey r <> ")"
+canonicalKey (Fix (Uni f t)) = "u" <> show f <> "(" <> canonicalKey t <> ")"
+canonicalKey (Fix (Var i))   = "x" <> show i
+canonicalKey (Fix (Param i)) = "t" <> show i
+canonicalKey (Fix (Const x)) = "c" <> show x
+canonicalKey (Fix (Y i))     = "y" <> show i
+
+flattenCommutative :: Op -> Fix SRTree -> [Fix SRTree]
+flattenCommutative op (Fix (Bin op' l r))
+  | op == op' = flattenCommutative op l ++ flattenCommutative op r
+flattenCommutative _ t = [t]
+
 -- | Max N cap for bounded DB-native commands
 maxBoundedN :: Int
 maxBoundedN = 10000
@@ -1893,6 +2085,42 @@ getAllPatternsOnTree tree = go Map.empty tree
                                                  | (l', vl) <- Map.toList patsL
                                                  , (r', vr) <- Map.toList patsR])
     go acc (Fix (Y _))        = Map.insertWith (+) (VarPat 'A') 1 acc
+
+-- | Size-bounded pattern enumeration.  Patterns larger than @maxSize@ are
+-- pruned during the recursive combination step instead of being materialised
+-- and filtered afterwards.  This is essential for large/repetitive trees,
+-- where the unbounded map can be combinatorially huge.
+getAllPatternsOnTreeBounded :: Int -> Fix SRTree -> Map.Map Pattern Int
+getAllPatternsOnTreeBounded maxSize
+  | maxSize <= 0 = getAllPatternsOnTree
+  | otherwise = go
+  where
+    keeps p = lenPat p <= maxSize
+
+    go (Fix (Var ix))     = Map.fromList
+                              [ (Fixed (Var ix), 1), (VarPat 'A', 1) ]
+    go (Fix (Param ix))   = Map.fromList
+                              [ (Fixed (Param ix), 1), (VarPat 'A', 1) ]
+    go (Fix (Const x))    = Map.fromList
+                              [ (Fixed (Const x), 1), (VarPat 'A', 1) ]
+    go (Fix (Uni f t))    =
+      let pats = go t
+          acc  = Map.insertWith (+) (VarPat 'A') 1
+                   (Map.mapKeys (\t' -> Fixed (Uni f t')) pats)
+      in Map.filterWithKey (\k _ -> keeps k) acc
+    go (Fix (Bin op l r)) =
+      let patsL = go l
+          patsR = go r
+          combos = Map.fromList
+            [ (p, min vl vr)
+            | (l', vl) <- Map.toList patsL
+            , (r', vr) <- Map.toList patsR
+            , let p = relabelVarPat (Fixed (Bin op l' r'))
+            , keeps p
+            ]
+          acc = Map.insertWith (+) (VarPat 'A') 1 combos
+      in Map.filterWithKey (\k _ -> keeps k) acc
+    go (Fix (Y _))        = Map.singleton (VarPat 'A') 1
 
 -- | Pure token frequency counting on a Fix SRTree.
 -- Counts operator shapes (e.g., "how many Add, how many Exp").
@@ -1986,7 +2214,248 @@ expandNaryNodes db seen n ((cid, cnt) : rest) = do
 
 naryTreeOp :: NOp -> [Fix SRTree] -> Fix SRTree
 naryTreeOp _ [] = Fix (Var 0)
-naryTreeOp op ts = foldr1 (\a b -> Fix (Bin (toOp op) a b)) ts
+naryTreeOp op ts = foldr1 (\a b -> Fix (Bin (toOp op) a b)) (sortTrees ts)
+
+-- | Enumerates up to @n@ expressions rooted at @eid@ by crossing the e-node
+-- alternatives of every child e-class (the DB-native counterpart of
+-- 'getNExpressionsFrom'), with a depth cap @d@ (15, as in the in-memory
+-- version) and the same per-path e-class visit budget ('maxClassVisits'):
+-- a class whose path budget is exhausted contributes no trees, cutting cyclic
+-- re-entry (e.g. from a @v0 -> v0 * v0 / v0@ rewrite) instead of expanding it
+-- to the depth cap. Trees of size more than @mlen@ (@mlen <= 0@ = no limit,
+-- size as in 'exprSize': printed variables/parameters/operators, constants
+-- not counted) are pruned as they are built, so long (e.g. cycle-spliced)
+-- variants do not consume the row budget. A merged-away id (no page, or an
+-- emptied one) is retried at its canonical root, so ids orphaned by
+-- @merge@ (e.g. by a @t0 -> square(t0)@ rule) do not silently empty the
+-- whole enumeration. The caller dedupes; 'naryTreeOp' rebuilds n-ary nodes.
+extractNFromDB :: SqlBackend db => db -> Int -> Int -> Int -> EClassId -> IO [Fix SRTree]
+extractNFromDB db n mlen d eid = do
+  ref   <- newIORef maxExtractNodes
+  cache <- (,) <$> newIORef IntMap.empty <*> newIORef IntMap.empty
+  extractNFromDBVis db ref cache n mlen d maxExtractNodes IntMap.empty eid
+
+-- | @bud@ is the caller's slice of the *global* expansion budget (@ref@):
+-- every call decrements the global counter (bounding the total work) and
+-- fans its own slice out equally among its e-nodes/children (bounding each
+-- participant, so cycle e-nodes cannot starve the natural ones).
+extractNFromDBVis :: SqlBackend db => db -> IORef Int -> (IORef (IntMap.IntMap (Maybe EClass)), IORef (IntMap.IntMap EClassId)) -> Int -> Int -> Int -> Int -> IntMap.IntMap Int -> EClassId -> IO [Fix SRTree]
+extractNFromDBVis db ref cache n mlen d bud visits eid
+  | bud <= 0 || d <= 0 = pure []
+  | otherwise = do
+      b <- readIORef ref
+      if b <= 0
+        then pure []
+        else do writeIORef ref (b - 1)
+                extractNFromDBCore db ref cache n mlen d bud visits eid
+
+-- | The total expansion budget ('maxExtractNodes') bounds the search work on
+-- dense/cyclic graphs; results are truncated rather than the search exploding.
+extractNFromDBCore :: SqlBackend db => db -> IORef Int -> (IORef (IntMap.IntMap (Maybe EClass)), IORef (IntMap.IntMap EClassId)) -> Int -> Int -> Int -> Int -> IntMap.IntMap Int -> EClassId -> IO [Fix SRTree]
+extractNFromDBCore db ref cache n mlen d bud visits eid = do
+  let visits' = IntMap.insertWith (+) eid 1 visits
+  if visits' IntMap.! eid > maxClassVisits
+    then pure []
+    else do
+      mPage <- cachedRead cache eid
+      case mPage of
+        Nothing -> retryCanonical visits'
+        Just ec -> do
+          let best  = _best (_info ec)
+              -- the cost-best e-node (usually the natural/terminal one) first,
+              -- terminals before deep junk: cycle e-nodes must not starve the
+              -- enumeration of the natural trees
+              nodes = sortOn (\en -> (if en == best then 0 else 1, length (eChildren en)))
+                             (Set.toList (_eNodes ec))
+          case nodes of
+            [] -> retryCanonical visits'
+            _  -> concat <$> go n d bud visits' nodes
+  where
+    -- a merged-away id has no page (or an emptied one): retry at its
+    -- canonical root. The visit budget bounds canonical-chain loops.
+    retryCanonical v = do
+      eid' <- cachedCanon eid
+      if eid' == eid then pure [] else extractNFromDBVis db ref cache n mlen d bud v eid'
+    -- per-call caches: the same classes (and the same canonical redirects of
+    -- merged-away ids) are revisited through many paths; reading/decoding each
+    -- page and resolving each canonical once keeps the traversal cheap
+    cachedRead c e = do
+      cm <- readIORef (fst c)
+      case IntMap.lookup e cm of
+        Just v  -> pure v
+        Nothing -> do
+          mp <- readPage db e
+          let v = fmap (\p -> decode p :: EClass) mp
+          modifyIORef' (fst c) (IntMap.insert e v)
+          pure v
+    cachedCanon e = do
+      cm <- readIORef (snd cache)
+      case IntMap.lookup e cm of
+        Just c  -> pure c
+        Nothing -> do
+          c <- canonicalEidDB db e
+          modifyIORef' (snd cache) (IntMap.insert e c)
+          pure c
+    small t = mlen <= 0 || exprSize t <= mlen
+    go _ _ _ _ [] = pure []
+    go _ 0 _ _ _  = pure []
+    go n' d' b v nodes@(node:ns)
+      | b <= 0 = pure []
+      | otherwise = do
+      -- every e-node gets an equal share of the remaining budget slice
+      let bSlice = max 1 (b `div` length nodes)
+      tt <- case node of
+              EVar ix     -> pure [Fix (Var ix)]
+              EParam ix   -> pure [Fix (Param ix)]
+              EConst x    -> pure [Fix (Const x)]
+              EUni f t    -> do ts <- extractNFromDBVis db ref cache n' mlen (d' - 1) bSlice v t
+                                pure $ filter small (Prelude.map (Fix . Uni f) ts)
+              EBin op l r -> do l' <- extractNFromDBVis db ref cache n' mlen (d' - 1) (max 1 (bSlice `div` 2)) v l
+                                r' <- extractNFromDBVis db ref cache n' mlen (d' - 1) (max 1 (bSlice `div` 2)) v r
+                                pure [t | [li, ri] <- crossBySize n (sizeBudget mlen (if op == Mul then 0 else 1))
+                                                 [annotateBin op l', annotateBin op r']
+                                     , let t = Fix (Bin op li ri), small t]
+              ENAry op xs -> do let ys = expandedList xs
+                                    bEach = max 1 (bSlice `div` max 1 (length ys))
+                                tss <- forM ys $ \y -> extractNFromDBVis db ref cache n' mlen (d' - 1) bEach v y
+                                pure [t | comb <- crossBySize n (sizeBudget mlen (if op == EMul then 0 else length ys - 1))
+                                                 (map (annotateNAry op) tss)
+                                     , let t = naryTreeOp op comb, small t]
+      let n'' = n' - length tt
+      if n'' <= 0
+        then pure [tt]
+        else (tt :) <$> go n'' d' (max 0 (b - bSlice)) v ns   -- sibling e-nodes share the depth level
+
+-- * Permutations of sum and product children
+
+-- | Parses the optional arguments of @getNExprs@: the permutation mode
+-- (@off@ = one row per expression, @permutations@ = one row per distinct
+-- ordering of the children of every sum/product), the display options
+-- @div@ and @sqr@ (see 'showExprOpts'), and @maxlen=NNN@ (maximum expression
+-- size, 0 = no limit; size as in 'exprSize'), longer expressions are pruned
+-- during the enumeration, so they do not consume the row budget).
+parseDisplayArgs :: [String] -> Either String (Bool, Bool, Bool, Int)
+parseDisplayArgs = foldM step (False, False, False, 0)
+  where
+    step (p, d, s, ml) tok = case map toLower tok of
+      m | m `elem` ["off", "none", "false", "no"] -> Right (False, d, s, ml)
+        | m `elem` ["permutations", "permute", "perms", "on", "true", "yes"] -> Right (True, d, s, ml)
+        | m == "div" -> Right (p, True, s, ml)
+        | m == "sqr" -> Right (p, d, True, ml)
+        | "maxlen=" `isPrefixOf` m -> case readMaybe (drop 7 m) of
+            Just v | v >= 0 -> Right (p, d, s, v)
+            _ -> Left ("invalid maxlen value '" <> tok <> "': expected maxlen=NNN")
+        | otherwise -> Left ("unknown option '" <> tok <> "': use off|permutations, div, sqr, maxlen=NNN")
+
+-- | Renders a tree like 'showExpr' with optional display rewrites: @div@
+-- renders @Recip@ factors inside a product as divisions (@x * Recip(y)@ is
+-- shown as @(x / y)@), @sqr@ renders squares as @SQR(x)@ instead of
+-- @(x ^ 2.0)@. With both options off this is exactly 'showExpr'.
+showExprOpts :: Bool -> Bool -> Fix SRTree -> String
+showExprOpts False False = showExpr
+showExprOpts asDiv asSqr = go
+  where
+    go (Fix (Var ix))   = 'x' : show ix
+    go (Fix (Param ix)) = 't' : show ix
+    go (Fix (Const c))  = show c
+    go (Fix (Y ix))     = 'y' : show ix
+    -- same rewrites as Data.SRTree.Print.removeProtection
+    go (Fix (Uni SqrtAbs t))    = go (Fix (Uni Sqrt (Fix (Uni Abs t))))
+    go (Fix (Uni LogAbs t))     = go (Fix (Uni Log (Fix (Uni Abs t))))
+    go (Fix (Uni Square t))     = go (Fix (Bin Power t (Fix (Const 2))))
+    go (Fix (Uni Cube t))       = go (Fix (Bin Power t (Fix (Const 3))))
+    go (Fix (Bin PowerAbs l r)) = go (Fix (Bin Power (Fix (Uni Abs l)) r))
+    go (Fix (Bin AQ l r))       = go (Fix (Bin Div l (Fix (Uni Sqrt (Fix (Bin Add (Fix (Const 1)) (Fix (Bin Mul r r))))))))
+    -- sqr: x ^ 2 as SQR(x)
+    go (Fix (Bin Power t (Fix (Const c)))) | asSqr, c == 2 = "SQR(" <> go t <> ")"
+    -- div: flatten products containing Recip factors into num/denominator
+    go t@(Fix (Bin Mul _ _)) | asDiv, any isRec (flattenMul t) = renderChain (flattenMul t)
+    go (Fix (Uni f t))    = show f <> "(" <> go t <> ")"
+    go (Fix (Bin op l r)) = "(" <> go l <> " " <> showOp op <> " " <> go r <> ")"
+    isRec (Fix (Uni Recip _)) = True
+    isRec _ = False
+    flattenMul (Fix (Bin Mul l r)) = flattenMul l ++ flattenMul r
+    flattenMul x = [x]
+    -- each Recip factor renders as a division appended to the factor right
+    -- before it (or 1 when it comes first); consecutive Recips chain as
+    -- repeated division: Mul[x, y, Recip z] renders as x * (y / z),
+    -- Mul[x, Recip z, y] as (x / z) * y, Mul[Recip z, x, y] as
+    -- (1 / z) * x * y, and Mul[x, Recip z, Recip w] as ((x / z) / w) -- so
+    -- permutations keep distinct renderings.
+    renderChain fs = case foldl step [] fs of
+      [u] -> u
+      us  -> "(" <> intercalate " * " (reverse us) <> ")"
+      where
+        step segs (Fix (Uni Recip r)) = case segs of
+          (prev : rest) -> ("(" <> prev <> " / " <> go r <> ")") : rest
+          []            -> ["(1 / " <> go r <> ")"]
+        step segs f = go f : segs
+
+-- | Expands each tree into its distinct sum/mul orderings when the flag is
+-- set (natural order first), keeping the input as-is otherwise. At most
+-- 'maxPermRows' orderings are kept per expression and at most 'maxPermScan'
+-- raw candidates are examined, deduplicating as they are generated (the raw
+-- cross product of nested chain orderings is factorial and must never be
+-- materialised).
+permuteSumMul :: Bool -> [Fix SRTree] -> [Fix SRTree]
+permuteSumMul False ts = ts
+permuteSumMul True  ts = concatMap (takeDistinctBy showExpr maxPermRows maxPermScan . permuteTree) ts
+
+-- | Upper bound on the number of orderings shown per expression (a k-ary
+-- sum/product has k! orderings).
+maxPermRows :: Int
+maxPermRows = 1000
+
+-- | Upper bound on how many raw orderings are examined per expression before
+-- giving up: a guard for expressions whose distinct orderings are few but
+-- whose raw cross product is factorial (e.g. chains of repeated factors).
+maxPermScan :: Int
+maxPermScan = 20000
+
+-- | Order-preserving deduplication by a printed key (O(n) via a hash set),
+-- replacing the quadratic 'nub'/'nubBy' on large permutation outputs.
+nubByKey :: (a -> String) -> [a] -> [a]
+nubByKey key = go Set.empty
+  where
+    go _ [] = []
+    go seen (x:xs)
+      | s `Set.member` seen = go seen xs
+      | otherwise           = x : go (Set.insert s seen) xs
+      where s = key x
+
+-- | Takes up to @k@ elements with distinct keys, examining at most @scan@
+-- candidates (input order preserved).
+takeDistinctBy :: (a -> String) -> Int -> Int -> [a] -> [a]
+takeDistinctBy key k scan = go Set.empty 0 0
+  where
+    go _ _ _ [] = []
+    go seen examined kept (x:xs)
+      | kept >= k || examined >= scan = []
+      | s `Set.member` seen = go seen (examined + 1) kept xs
+      | otherwise           = x : go (Set.insert s seen) (examined + 1) (kept + 1) xs
+      where s = key x
+
+-- | All orderings of the children of every @+@ and @*@ node of a
+-- tree, natural order first (raw candidates: the caller deduplicates and
+-- caps them, see 'permuteSumMul'). Only @+@ and @*@ chains are permuted;
+-- @-@, @/@, ... are kept intact (their subtrees are still permuted). Chains
+-- are rebuilt right-associated, matching 'naryTreeOp', so the natural ordering
+-- reproduces the extracted tree.
+permuteTree :: Fix SRTree -> [Fix SRTree]
+permuteTree t = t : alternatives t
+  where
+    alternatives tr = case tr of
+      Fix (Bin Add _ _) -> chainAlts Add (flattenChain Add tr)
+      Fix (Bin Mul _ _) -> chainAlts Mul (flattenChain Mul tr)
+      Fix (Uni f c)     -> [ Fix (Uni f c') | c' <- permuteTree c ]
+      Fix (Bin op l r)  -> [ Fix (Bin op l' r') | l' <- permuteTree l, r' <- permuteTree r ]
+      _                 -> []
+    chainAlts op cs =
+      [ foldr1 (\a b -> Fix (Bin op a b)) combo
+      | order <- permutations cs
+      , combo <- mapM permuteTree order ]
+    flattenChain op (Fix (Bin op' l r)) | op' == op = flattenChain op l ++ flattenChain op r
+    flattenChain _ tr = [tr]
 
 -- Helper: collect e-class IDs from an ENode (for DBGetNEclasses)
 collectEClassIds :: ENode -> [EClassId]
@@ -2211,6 +2680,19 @@ getFormat = Prelude.read . Prelude.map toUpper . Prelude.last . splitOn "."
 -- to the 'SRAlgs' parser to use, defaulting to TIR on an unknown name.
 algToAlgs :: String -> SRAlgs
 algToAlgs = fromMaybe TIR . readMaybe . Prelude.map toUpper
+
+-- | Parse the algorithm/format name accepted by the insert commands. A
+-- trailing @-PARAMS@ suffix (case-insensitive, e.g. @TIR-PARAMS@) selects the
+-- parameter-preserving parse mode: @t<N>@ in the input is exactly @Param N@,
+-- with no per-occurrence relabeling, so repeated @tN@ labels stay shared
+-- (@t0 + t0@ is one parameter with multiplicity two) and a printed form can
+-- be re-inserted verbatim into its own e-class. Without the suffix the
+-- parameters are relabeled per occurrence (the historical behavior).
+parseInsertAlg :: String -> (SRAlgs, Bool)
+parseInsertAlg alg
+  | "-PARAMS" `isSuffixOf` Prelude.map toUpper alg =
+      (algToAlgs (Prelude.take (Prelude.length alg - Prelude.length ("-PARAMS" :: String)) alg), False)
+  | otherwise = (algToAlgs alg, True)
 
 
 

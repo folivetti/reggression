@@ -58,7 +58,7 @@ def _preload_peer_ffi(pkg_name: str) -> None:
 
 _preload_peer_ffi("eggp")
 
-VERSION: str = "2.5.0"
+VERSION: str = "2.8.1"
 
 
 _hs_rts_init: bool = False
@@ -95,6 +95,18 @@ def main(args: List[str] = []) -> int:
 def reggression_run(myCmd : str, dataset : str, testData : str, loss : str, loadFrom : str, dumpTo : str, parseCSV : str, parseParams : int, calcDL : int, calcFit : int, varnames : list) -> str:
     with hs_rts_init(["reggression", "+RTS", "-F1.2", "-RTS"]):
         return unsafe_hs_reggression_run(myCmd, dataset, testData, loss, loadFrom, dumpTo, parseCSV, parseParams, calcDL, calcFit, varnames)
+
+def _ruleset_arg(ruleset):
+    """Normalize a ruleset spec into its command-string form.
+
+    Accepts a builtin rule set name ("default", "params", "simple",
+    "constant", "basic", "fun", "merge-only"), "@FILE" with one rule per
+    line ("#" comments), a single rule string, or a list of rule strings
+    (joined with ";").
+    """
+    if isinstance(ruleset, (list, tuple)):
+        return "; ".join(str(r) for r in ruleset)
+    return str(ruleset)
 
 class Reggression():
     """ Starts up the r🥚ression engine.
@@ -409,18 +421,95 @@ class Reggression():
         '''
         cistr = " with ci" if ci else ""
         return self.runQuery(f"optimize {self._dbSpec()} {self.dataset_name} {self.dataset} {n}{cistr} {self.loss_arg}", df=False)
-    def eqsat(self, n=1):
+    def eqsat(self, n=1, ruleset="default"):
         ''' run n steps of equality saturation
-        sequentially for each rule (see https://github.com/folivetti/srtree/blob/main/src/Algorithm/EqSat/Simplify.hs)
+
+        Parameters
+        ----------
+
+        n : int, default=1
+            Number of equality-saturation iterations.
+
+        ruleset : str or list of str, default="default"
+            Which equivalence rules to use:
+
+            - a builtin rule set name: "default", "params", "simple",
+              "constant", "basic", "fun" or "merge-only";
+            - "@FILE": a text file with one rule per line ("#" comments);
+            - a rule string or list of rule strings (joined with ";"),
+              e.g. "x + 0 -> x; log(exp(x)) <=> x".
+
+            A rule is written as `lhs -> rhs` (one-way) or `lhs <=> rhs`
+            (bidirectional), optionally with conditions on the matched
+            pattern variables: "x / x -> 1 | isNotZero(x), isPositive(y)".
+            Patterns use the usual expression syntax where `x<i>` is
+            variable i, `t<i>` is parameter i, and single letters (or
+            `v<i>`) are wildcards. `...` matches the remaining factors of a
+            product (or summands of a sum) of any arity, e.g.
+            `exp(v1) * ... -> recip(exp(negate(v1))) * ...` rewrites the
+            `exp` factor inside any product (needed because products are
+            matched as exact multisets of their factors). Known conditions: isConst, isConstPos,
+            isNotParam, isNotZero, isEven, isInteger, isPositive, isValid.
+
+            See the built-in rules at
+            https://github.com/folivetti/srtree/blob/main/src/Algorithm/EqSat/Simplify.hs
+
         Note: if the e-graph is large, this will take some seconds. This will not ensure saturation as it will run each rule
         sequentially.
         '''
-        query = f"eqsat {self._dbSpec()} {self.dataset_name} {n} default"
+        rs = _ruleset_arg(ruleset)
+        query = f"eqsat {self._dbSpec()} {self.dataset_name} {n} {rs}"
         return self.runQuery(query, df=False)
-    def getNExpressions(self, eid, n=10):
-        ''' return n expressions described by e-class id eid 
+    def getNExpressions(self, eid, n=10, permutations="off", asDiv=False, asSqr=False, maxlen=0):
+        ''' return up to n expressions equivalent to e-class id eid
+
+        The expressions are enumerated by crossing the e-node alternatives of
+        the e-class and its sub-classes (so rewritten equivalents show up
+        here), deduplicated by their printed form.
+
+        Parameters
+        ----------
+
+        eid : int
+            E-class id
+
+        n : int, default=10
+            Maximum number of distinct expressions to return
+
+        permutations : bool or str, default="off"
+            If True or "permutations", also display the distinct orderings of
+            the children of every sum and product in each expression (e.g.
+            `x + 2*x + log(x)`, `2*x + x + log(x)`, `log(x) + x + 2*x`, ...),
+            natural order first. If False or "off", display each expression once.
+
+        asDiv : bool, default=False
+            Render Recip factors inside products as division, paired with the
+            factor before them (Mul[x, y, Recip z] renders as `x * (y / z)`,
+            Mul[x, Recip z, y] as `(x / z) * y`, Mul[Recip z, x, y] as
+            `(1 / z) * x * y`), so permuted orderings stay distinct.
+            Consecutive Recips chain as repeated division (Mul[x, Recip z,
+            Recip w] renders as `((x / z) / w)`).
+
+        asSqr : bool, default=False
+            Render squares as `SQR(x)` instead of `(x ^ 2.0)`.
+
+        maxlen : int, default=0
+            Maximum expression size (0 = no limit), counted as the number of
+            nodes as written -- every variable, parameter and numeric
+            constant counts one, every operator counts one, and a division
+            counts as one operator (so `x0 * (t0 / (x1 ^ 2.0))` has size 7).
+            Expressions larger than this are pruned while enumerating, so
+            long (e.g. cycle-spliced) variants neither show up in the output
+            nor consume the row budget `n`.
         '''
-        return self.runQuery(f"getNExprs {self._dbSpec()} {self.dataset_name} {n} {eid}")
+        opts = ["permutations" if permutations else "off"] if isinstance(permutations, bool) else [str(permutations)]
+        if asDiv:
+            opts.append("div")
+        if asSqr:
+            opts.append("sqr")
+        if maxlen and maxlen > 0:
+            opts.append(f"maxlen={int(maxlen)}")
+        return self.runQuery(f"getNExprs {self._dbSpec()} {self.dataset_name} {n} {eid} {' '.join(opts)}")
     def subtrees(self, n):
         ''' Return the subtrees of e-class n
 
@@ -430,7 +519,7 @@ class Reggression():
             E-class id of the e-class
         '''
         return self.runQuery(f"subtrees {self._dbSpec()} {self.dataset_name} {n}", df=False)
-    def insert(self, expr, alg="TIR"):
+    def insert(self, expr, alg="TIR", relabel=True):
         ''' Insert a new expression
 
         Parameters
@@ -440,8 +529,15 @@ class Reggression():
         alg : str, default="TIR"
             Equation format/algorithm used to parse the expression (one of
             TIR, HL, OPERON, BINGO, GOMEA, PYSR, SBP, EPLEX, NEOGP).
+        relabel : bool, default=True
+            If True, parameter indices are relabeled per occurrence (so
+            `t0 + t0` arrives as two distinct parameters). If False, `t<N>`
+            is exactly `Param N`, no relabeling: repeated `tN` labels stay
+            shared and a printed form can be re-inserted verbatim into its
+            own e-class (round-trip closure).
         '''
-        return self.runQuery(f"insert {self._dbSpec()} {self.dataset_name} {alg} {expr}", df=False)
+        algArg = alg if relabel else f"{alg}-PARAMS"
+        return self.runQuery(f"insert {self._dbSpec()} {self.dataset_name} {algArg} {expr}", df=False)
     def pareto(self, byFitness=True, ci=False, dataPath=None):
         ''' Return the Pareto front of accuracy x size
 
@@ -470,6 +566,40 @@ class Reggression():
             e-class id of the expression.
         '''
         return self.runQuery(f"extract-pattern {self._dbSpec()} {self.dataset_name} {eid}")
+
+    def patternInstances(self, fname="", fitDb="", dataset="", n=0, minSize=2, maxSize=10, rootsFile="-"):
+        '''Enumerate (root e-class, pattern) instances for many e-classes.
+
+        Returns a CSV string with columns
+        ``RootId,RootExpression,RootSize,Pattern,PatternSize,PatternCount``.
+        Patterns are enumerated from the best expression of each root with the
+        same semantics as :meth:`extractPattern`.
+
+        Parameters
+        ----------
+        fname : str, default=""
+            E-graph database. If empty, uses ``self.db``.
+        fitDb : str, default=""
+            Fit database, used only when ``n > 0`` and no roots file is given.
+        dataset : str, default=""
+            Dataset name for the top-N selection (default: session dataset).
+        n : int, default=0
+            If ``rootsFile`` is not given: ``n > 0`` selects the top-N roots by
+            fitness from ``fitDb``; ``n = 0`` selects every canonical e-class.
+        minSize : int, default=2
+            Minimum structural pattern size (``lenPat``).
+        maxSize : int, default=10
+            Maximum structural pattern size. ``0`` means no maximum.
+        rootsFile : str, default="-"
+            File with one root e-id per line. ``"-"`` means no roots file.
+        '''
+        db = fname or self.db
+        fd = fitDb or self.fitDb
+        dbSpec = f"{db}:{fd}" if fd else db
+        ds = dataset or self.dataset_name
+        return self.runQuery(
+            f"pattern-instances {dbSpec} {ds} {n} {minSize} {maxSize} {rootsFile}",
+            df=False)
     def distributionOfTokens(self, top=-1):
         ''' Return the counts and average fitness of tokens.
 
@@ -671,19 +801,47 @@ class Reggression():
         fd = fitDb or self.fitDb
         dbSpec = f"{db}:{fd}" if fd else db
         return self.runQuery(f"refresh-fitness {dbSpec} {self.dataset_name}", df=False)
+    def dbEqSat(self, fname="", iterations=10, ruleset="default", fitDb=""):
+        ''' Run equality saturation fully out-of-core against the e-graph
+        stored in `fname`: the graph is lazily loaded from the DB, saturated,
+        and written back. O(1) memory (paged). See `eqsat` for the `ruleset`
+        syntax (builtin name, "@FILE", or inline rules separated by ";").
+
+        Parameters
+        ----------
+
+        fname : str, default=""
+            SQLite database filename. If empty, uses self.db.
+
+        iterations : int, default=10
+            Number of equality-saturation iterations.
+
+        ruleset : str or list of str, default="default"
+            Rule set specification (see `eqsat`).
+
+        fitDb : str, default=""
+            Optional separate fit database filename.
+        '''
+        db = fname or self.db
+        fd = fitDb or self.fitDb
+        dbSpec = f"{db}:{fd}" if fd else db
+        rs = _ruleset_arg(ruleset)
+        return self.runQuery(f"eqsat {dbSpec} {self.dataset_name} {iterations} {rs}", df=False)
     def dbEqSatFrontier(self, fname="", iterations=10, ruleset="default", fitDb=""):
         ''' Re-saturate only the frontier of a lazily loaded (out-of-core) e-graph:
         the e-classes that were created or merged since the last re-saturation pass
         (tracked in the DB's `frontier` table). The matcher's candidate roots are
         restricted to the frontier, so unchanged parts of the graph are not re-worked.
         The frontier is cleared afterwards. O(1) memory (paged). The pure in-memory
-        eggp loop and a full `dbEqSat` are unaffected.
+        eggp loop and a full `dbEqSat` are unaffected. See `eqsat` for the
+        `ruleset` syntax (builtin name, "@FILE", or inline rules separated by ";").
         '''
         db = fname or self.db
         fd = fitDb or self.fitDb
         dbSpec = f"{db}:{fd}" if fd else db
-        return self.runQuery(f"eqsat-frontier {dbSpec} {self.dataset_name} {iterations} {ruleset}", df=False)
-    def dbInsert(self, fname="", expr="", alg="TIR", fitDb=""):
+        rs = _ruleset_arg(ruleset)
+        return self.runQuery(f"eqsat-frontier {dbSpec} {self.dataset_name} {iterations} {rs}", df=False)
+    def dbInsert(self, fname="", expr="", alg="TIR", fitDb="", relabel=True):
         ''' Local eggp delta: insert a single expression into the DB-backed
         (out-of-core) e-graph in `fname`. Its subgraph is written through and
         content-addressed (existing subexpressions dedup against the live
@@ -700,6 +858,12 @@ class Reggression():
             Expression to insert
         fitDb : str, default=""
             Optional separate fit database filename.
+        relabel : bool, default=True
+            If True, parameter indices are relabeled per occurrence (so
+            `t0 + t0` arrives as two distinct parameters). If False, `t<N>`
+            is exactly `Param N`, no relabeling: repeated `tN` labels stay
+            shared and a printed form can be re-inserted verbatim into its
+            own e-class (round-trip closure).
 
         Returns
         -------
@@ -708,7 +872,8 @@ class Reggression():
         db = fname or self.db
         fd = fitDb or self.fitDb
         dbSpec = f"{db}:{fd}" if fd else db
-        v = self.runQuery(f"insert {dbSpec} {self.dataset_name} {alg} {expr}", df=False)
+        algArg = alg if relabel else f"{alg}-PARAMS"
+        v = self.runQuery(f"insert {dbSpec} {self.dataset_name} {algArg} {expr}", df=False)
         return int(str(v).strip())
     def dbSetFit(self, fname="", eid=0, fitness=0.0, fitDb=""):
         ''' Record the fitness of a single e-class in `dataset_fit`, so a

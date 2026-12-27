@@ -115,18 +115,27 @@ loadCmd varnames _ = helpCmd ["load"]
 importCmd varnames loss vars (db:eqs:ds:_) = let (f, fp) = splitColon db in run (ImportDB f fp eqs ds loss vars True) >>= printFun varnames [] [] loss
 importCmd varnames _ _ _ = helpCmd ["import"]
 
-eqSatCmd varnames (fname:ds:n:rs:_) = case readMaybe @Int n of
+eqSatCmd varnames (fname:ds:n:rest) = case readMaybe @Int n of
                                         Nothing -> pure "The n must be an integer."
-                                        Just k  -> let (f, fp) = splitColon fname in run (DBEqSat f fp ds k rs) >>= printFun varnames [] [] (NLL Gaussian)
+                                        Just k  -> let (f, fp) = splitColon fname
+                                                       rs = if null rest then "default" else unwords rest
+                                                   in run (DBEqSat f fp ds k rs) >>= printFun varnames [] [] (NLL Gaussian)
 eqSatCmd varnames _ = helpCmd ["eqsat"]
 
-eqSatFrontierCmd varnames (fname:ds:n:rs:_) = case readMaybe @Int n of
+eqSatFrontierCmd varnames (fname:ds:n:rest) = case readMaybe @Int n of
                                         Nothing -> pure "The n must be an integer."
-                                        Just k  -> let (f, fp) = splitColon fname in run (DBEqSatFrontier f fp ds k rs) >>= printFun varnames [] [] (NLL Gaussian)
+                                        Just k  -> let (f, fp) = splitColon fname
+                                                       rs = if null rest then "default" else unwords rest
+                                                   in run (DBEqSatFrontier f fp ds k rs) >>= printFun varnames [] [] (NLL Gaussian)
 eqSatFrontierCmd varnames _ = helpCmd ["eqsat-frontier"]
 
 insertCmd varnames (fname:ds:alg:args) = let (f, fp) = splitColon fname in run (DBInsert f fp ds alg (unwords args)) >>= printFun varnames [] [] (NLL Gaussian)
 insertCmd varnames _ = helpCmd ["insert"]
+
+-- | Insert and report whether the expression already existed: \"EID,1\"
+-- (existing) or \"EID,0\" (new). No fitting/evaluation is performed.
+insertCheckCmd varnames (fname:ds:alg:args) = let (f, fp) = splitColon fname in run (DBInsertCheck f fp ds alg (unwords args)) >>= printFun varnames [] [] (NLL Gaussian)
+insertCheckCmd varnames _ = helpCmd ["insert-check"]
 
 setFitCmd varnames (fname:ds:eid:fit:_) = case (readMaybe @Int eid, readMaybe @Double fit) of
     (Just e, Just f) -> let (fp, fp') = splitColon fname in run (DBSetFit fp fp' ds e f) >>= printFun varnames [] [] (NLL Gaussian)
@@ -189,8 +198,10 @@ subtreesCmd varnames (fname:ds:eid:_) = case readMaybe @Int eid of
     Just n  -> let (f, fp) = splitColon fname in run (DBSubtrees f fp ds n) >>= printFun varnames [] [] (NLL Gaussian)
 subtreesCmd varnames _ = helpCmd ["subtrees"]
 
-getNExprsCmd varnames (fname:ds:n:eid:_) = case (readMaybe @Int n, readMaybe @Int eid) of
-    (Just k, Just e) -> let (f, fp) = splitColon fname in run (DBGetNExprs f fp ds k e) >>= printFun varnames [] [] (NLL Gaussian)
+getNExprsCmd varnames (fname:ds:n:eid:rest) = case (readMaybe @Int n, readMaybe @Int eid) of
+    (Just k, Just e) -> let (f, fp) = splitColon fname
+                            opts = unwords rest
+                       in run (DBGetNExprs f fp ds k e opts) >>= printFun varnames [] [] (NLL Gaussian)
     _ -> pure "getNExprs requires N EID as integers"
 getNExprsCmd varnames _ = helpCmd ["getNExprs"]
 
@@ -198,6 +209,29 @@ getNEclassesCmd varnames (fname:ds:n:eid:_) = case (readMaybe @Int n, readMaybe 
     (Just k, Just e) -> let (f, fp) = splitColon fname in run (DBGetNEclasses f fp ds k e) >>= printFun varnames [] [] (NLL Gaussian)
     _ -> pure "getNEclasses requires N EID as integers"
 getNEclassesCmd varnames _ = helpCmd ["getNEclasses"]
+
+canonicalEidCmd varnames (fname:ds:eid:_) = case readMaybe @Int eid of
+    Nothing -> pure "The id must be an integer."
+    Just n  -> let (f, fp) = splitColon fname in run (DBCanonicalEid f fp ds n) >>= printFun varnames [] [] (NLL Gaussian)
+canonicalEidCmd varnames _ = helpCmd ["canonical-eid"]
+
+canonicalExprsCmd varnames (fname:ds:rest) =
+    let (f, fp) = splitColon fname
+        parseN []    = Just 0
+        parseN (x:_) = readMaybe @Int x
+    in case parseN rest of
+         Nothing -> pure "The n must be an integer."
+         Just k  -> run (DBCanonicalExprs f fp ds k) >>= printFun varnames [] [] (NLL Gaussian)
+canonicalExprsCmd varnames _ = helpCmd ["canonical-expressions"]
+
+fittedExprsCmd varnames (fname:ds:rest) =
+    let (f, fp) = splitColon fname
+        parseN []    = Just 0
+        parseN (x:_) = readMaybe @Int x
+    in case parseN rest of
+         Nothing -> pure "The n must be an integer."
+         Just k  -> run (DBFittedExprs f fp ds k) >>= printFun varnames [] [] (NLL Gaussian)
+fittedExprsCmd varnames _ = helpCmd ["fitted-expressions"]
 
 eclassTerminalsCmd varnames (fname:ds:eid:_) = case readMaybe @Int eid of
     Nothing -> pure "The id must be an integer."
@@ -250,6 +284,15 @@ extractPatCmd varnames (fname:ds:eid:_) = case readMaybe @Int eid of
     Just n  -> let (f, fp) = splitColon fname in run (DBExtractPat f fp ds n) >>= printFun varnames [] [] (NLL Gaussian)
 extractPatCmd varnames _ = helpCmd ["extract-pattern"]
 
+patternInstancesCmd varnames (fname:ds:n:minSize:maxSize:rootsFile:_) =
+    case (readMaybe @Int n, readMaybe @Int minSize, readMaybe @Int maxSize) of
+      (Just k, Just ms, Just xs) ->
+        let (f, fp) = splitColon fname
+        in run (DBPatternInstances f fp ds k ms xs rootsFile)
+             >>= printFun varnames [] [] (NLL Gaussian)
+      _ -> helpCmd ["pattern-instances"]
+patternInstancesCmd varnames _ = helpCmd ["pattern-instances"]
+
 distTokensCmd varnames (fname:ds:n:_) = case readMaybe @Int n of
                                         Nothing -> pure "The n must be an integer."
                                         Just k  -> let (f, fp) = splitColon fname in run (DBDistTokens f fp ds k) >>= printFun varnames [] [] (NLL Gaussian)
@@ -265,7 +308,7 @@ predictionDataCmd varnames loss (fname:ds:eid:dataPath:_) = case readMaybe @Int 
     Just n  -> let (f, fp) = splitColon fname in run (DBPredictionData f fp ds n dataPath loss) >>= printFun varnames [] [] (NLL Gaussian)
 predictionDataCmd varnames _ _ = helpCmd ["prediction-data"]
 
-commands = ["help", "top", "distribution", "distribution-pattern", "count", "modularity", "pareto", "report", "optimize", "eqsat", "eqsat-frontier", "insert", "set-fit", "stream", "push-fit", "refresh-fitness", "subtrees", "getNExprs", "getNEclasses", "eclass-terminals", "getENodeInfo", "top-pattern", "count-pattern", "pattern-map", "extract-pattern", "distribution-tokens", "profile-data", "prediction-data", "load", "import", "persist"]
+commands = ["help", "top", "distribution", "distribution-pattern", "count", "modularity", "pareto", "report", "optimize", "eqsat", "eqsat-frontier", "insert", "insert-check", "set-fit", "stream", "push-fit", "refresh-fitness", "subtrees", "getNExprs", "getNEclasses", "canonical-eid", "canonical-expressions", "fitted-expressions", "eclass-terminals", "getENodeInfo", "top-pattern", "count-pattern", "pattern-map", "extract-pattern", "pattern-instances", "distribution-tokens", "profile-data", "prediction-data", "load", "import", "persist"]
 
 topHlp = "top FILE DATASET N [with ci [data FILE]]: top-N e-classes by fitness from the SQLite database FILE. With ci, appends profile-likelihood CIs for the parameters (requires the data FILE)."
 
@@ -285,22 +328,27 @@ hlpMap = Map.fromList $ Prelude.zip commands
                             , "pareto FILE DATASET [with ci [data FILE]] [by fitness|by dl]: Pareto front over (fitness, size) from the SQLite database FILE."
                             , "report FILE DATASET N: display a detailed report for e-class N from the SQLite database FILE."
                             , "optimize FILE DATASET N: (re)optimize e-class N using NLopt, write fitness back to the SQLite database FILE."
-                            , "eqsat FILE DATASET ITER [RULES]: run ITER equality-saturation iterations out-of-core against the lazily loaded e-graph in SQLite FILE."
-                            , "eqsat-frontier FILE DATASET ITER [RULES]: re-saturate only the frontier of a lazily loaded e-graph in SQLite FILE."
-                            , "insert FILE DATASET EXPR: insert a single expression into the DB-backed e-graph in FILE."
+                            , "eqsat FILE DATASET ITER [RULES]: run ITER equality-saturation iterations out-of-core against the lazily loaded e-graph in SQLite FILE. RULES is a builtin rule set name (default, params, simple, constant, basic, fun, merge-only), @FILE with one rule per line ('#' comments), or inline rules separated by ';' (e.g. \"x + 0 -> x; log(exp(x)) <=> x\"). Conditions: \"x / x -> 1 | isNotZero(x)\"."
+                            , "eqsat-frontier FILE DATASET ITER [RULES]: re-saturate only the frontier of a lazily loaded e-graph in SQLite FILE. RULES as in eqsat."
+                            , "insert FILE DATASET ALG EXPR: insert a single expression into the DB-backed e-graph in FILE, parsing EXPR with algorithm/format ALG (TIR, HL, OPERON, BINGO, GOMEA, PYSR, SBP, EPLEX, NEOGP). An ALG suffix -PARAMS (e.g. TIR-PARAMS) preserves parameter indices: t<N> is exactly Param N (no per-occurrence relabeling), so repeated tN labels stay shared."
+                            , "insert-check FILE DATASET ALG EXPR: like insert, but returns \"EID,1\" if the expression already existed or \"EID,0\" if it was new (no fitting)."
                             , "set-fit FILE DATASET EID FITNESS: record the fitness of e-class EID in the fit database."
                             , "stream FILE OP N: stream the enode table by operator through a SQLite cursor, report count and first N matches."
                             , "push-fit FILE DATASET: write fitness/DL metrics into the fit table of the SQLite database FILE."
                             , "refresh-fitness FILE DATASET: overwrite in-memory fitness values with those stored in the fit table of the SQLite database FILE."
                             , "subtrees FILE DATASET N: list all e-class IDs in the best expression tree rooted at N from the SQLite database FILE."
-                            , "getNExprs FILE DATASET N EID: get up to N equivalent expressions from e-class EID in the SQLite database FILE."
+                            , "getNExprs FILE DATASET N EID [off|permutations] [div] [sqr]: get up to N distinct expressions equivalent to e-class EID (enumerated across the e-node alternatives of its sub-classes) from the SQLite database FILE. With 'permutations', also lists the distinct orderings of the children of every sum/product (e.g. x + 2*x + log(x), 2*x + x + log(x), ...), natural order first. 'div' renders Recip factors inside products as division paired with the factor before them (Mul[x, y, Recip z] shown as x * (y / z)), keeping permuted orderings distinct; 'sqr' renders squares as SQR(x) instead of (x ^ 2.0)."
                             , "getNEclasses FILE DATASET N EID: get e-class ID sets for up to N expression variants from EID in the SQLite database FILE."
+                            , "canonical-eid FILE DATASET EID: resolve EID to its canonical e-class id after equality saturation."
+                            , "canonical-expressions FILE DATASET [N]: list Id,Expression,Size,Key for canonical e-classes (all when N <= 0)."
+                            , "fitted-expressions FILE DATASET [N]: list Id,Expression,Fitness,Key for fitted e-classes in the dataset (all when N <= 0)."
                             , "eclass-terminals FILE DATASET EID: list all unique terminals inside e-class EID from the SQLite database FILE."
                             , "getENodeInfo FILE DATASET EID: list the e-nodes of e-class EID as (symbol, arity, cost) from the SQLite database FILE."
                             , "top-pattern FILE DATASET N PATTERN [root] [not] [ci [data FILE]]: top-N expressions matching PATTERN, with wildcard bindings (v0, v1, ...)."
                             , "count-pattern FILE DATASET PATTERN N: count structural pattern matches in top-N expressions from the SQLite database FILE."
                             , "pattern-map FILE DATASET PATTERN N: show wildcard bindings (v0, v1, ...) for each match of PATTERN in top-N expressions."
                             , "extract-pattern FILE DATASET EID: enumerate patterns in a single expression from the SQLite database FILE."
+                            , "pattern-instances FILE DATASET N MINSIZE MAXSIZE ROOTSFILE: enumerate root/pattern instances for many e-classes from the SQLite database FILE. ROOTSFILE contains one e-id per line (- = none); N > 0 selects the top-N roots from DATASET when no roots file is given, N = 0 selects all canonical e-classes; MAXSIZE <= 0 means no maximum pattern size."
                             , "distribution-tokens FILE DATASET N: count token frequencies in top-N expressions from the SQLite database FILE."
                             , "profile-data FILE DATASET EID DATAFILE: compute profile-likelihood data (taus, thetas, contours) for e-class EID using DATAFILE and the session loss."
                             , "prediction-data FILE DATASET EID DATAFILE: compute the profile-likelihood 95% prediction interval (x0 varied, other variables at their mean) for e-class EID using DATAFILE and the session loss."
@@ -338,6 +386,7 @@ reggressionDB myCmd dataset lossStr varnames = do
              , eqSatCmd varnames
              , eqSatFrontierCmd varnames
              , insertCmd varnames
+             , insertCheckCmd varnames
              , setFitCmd varnames
              , streamCmd varnames
              , pushFitCmd varnames
@@ -345,12 +394,16 @@ reggressionDB myCmd dataset lossStr varnames = do
              , subtreesCmd varnames
              , getNExprsCmd varnames
              , getNEclassesCmd varnames
+             , canonicalEidCmd varnames
+             , canonicalExprsCmd varnames
+             , fittedExprsCmd varnames
              , eclassTerminalsCmd varnames
              , enodeInfoCmd varnames
              , topPatternCmd varnames loss
              , countPatCmd varnames
              , patternMapCmd varnames
              , extractPatCmd varnames
+             , patternInstancesCmd varnames
              , distTokensCmd varnames
              , profileDataCmd varnames loss
              , predictionDataCmd varnames loss
